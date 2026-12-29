@@ -1,0 +1,197 @@
+{
+  "name": "slopunslop",
+  "displayName": "slopunslop",
+  "version": "0.0.1",
+  "publisher": "local",
+  "repository": "/ramdisk/nail",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onNotebook:notebook.markdown"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "hello",
+          "title": "Program Notebook",
+          "icon": "$(smiley)"
+        }
+      ]
+    },
+    "views": {
+      "hello": [
+        {
+          "id": "notebook.markdown.blocks",
+          "name": "Code Blocks"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "notebook.markdown.toggleBlocksSort",
+          "when": "view == notebook.markdown.blocks",
+          "group": "navigation"
+        },
+        {
+          "command": "notebook.markdown.followOff",
+          "when": "view == notebook.markdown.blocks && slopunslop.follow != false",
+          "group": "navigation@1"
+        },
+        {
+          "command": "notebook.markdown.followOn",
+          "when": "view == notebook.markdown.blocks && slopunslop.follow == false",
+          "group": "navigation@1"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "notebook.markdown.splitSelection",
+          "when": "resourceScheme == 'vscode-notebook-cell' && editorHasSelection && editorLangId != markdown",
+          "group": "1_modification"
+        },
+        {
+          "command": "notebook.markdown.splitOff",
+          "when": "resourceScheme == 'vscode-notebook-cell' && editorHasSelection && editorLangId != markdown",
+          "group": "1_modification"
+        },
+        {
+          "command": "notebook.markdown.mergeIntoCaller",
+          "when": "resourceScheme == 'vscode-notebook-cell' && editorLangId != markdown",
+          "group": "1_modification"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "notebook.markdown.mergeIntoCaller",
+          "when": "view == notebook.markdown.blocks",
+          "group": "1_modification"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "notebook.markdown.toggleBlocksSort",
+        "title": "Toggle Sort Order",
+        "icon": "$(sort-precedence)"
+      },
+      {
+        "command": "notebook.markdown.splitSelection",
+        "category": "Program Notebook",
+        "title": "Split and Include"
+      },
+      {
+        "command": "notebook.markdown.splitOff",
+        "category": "Program Notebook",
+        "title": "Split Off"
+      },
+      {
+        "command": "notebook.markdown.followOff",
+        "title": "Code Blocks: Following the cursor (click to stop)",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "notebook.markdown.followOn",
+        "title": "Code Blocks: Not following the cursor (click to follow)",
+        "icon": "$(eye-closed)"
+      },
+      {
+        "command": "notebook.markdown.goToBlock",
+        "category": "Program Notebook",
+        "title": "Go to Block by Name"
+      },
+      {
+        "command": "notebook.markdown.tangle",
+        "category": "Program Notebook",
+        "title": "Tangle to Folder"
+      },
+      {
+        "command": "notebook.markdown.weave",
+        "category": "Program Notebook",
+        "title": "Weave to File"
+      },
+      {
+        "command": "notebook.markdown.mergeIntoCaller",
+        "category": "Program Notebook",
+        "title": "Merge Block into Caller"
+      },
+      {
+        "command": "notebook.markdown.copyMcpSetup",
+        "category": "Program Notebook",
+        "title": "Copy Claude MCP Setup Command"
+      }
+    ],
+    "notebooks": [
+      {
+        "type": "notebook.markdown",
+        "displayName": "Notebook",
+        "selector": [
+          {
+            "filenamePattern": "*.md"
+          }
+        ],
+        "priority": "option"
+      }
+    ],
+    "configuration": {
+      "title": "Program Notebook",
+      "properties": {
+        "slopunslop.mcpPort": {
+          "type": "number",
+          "default": 47615,
+          "description": "Port of the MCP server on 127.0.0.1. Reload the window after changing it. Anything below 1024 disables it."
+        },
+        "slopunslop.templateHtml": {
+          "type": "string",
+          "default": "",
+          "description": "Path to a custom HTML template file for weaving. Must contain <!-- BODY -->. <!-- TITLE -->, <!-- TOC -->, and <!-- INDEX --> are optional. Leave empty to use the built-in template."
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "notebook.markdown.copyCells",
+        "key": "ctrl+c",
+        "mac": "cmd+c",
+        "when": "notebookEditorFocused && !inputFocus && notebookType == 'notebook.markdown'"
+      },
+      {
+        "command": "notebook.markdown.cutCells",
+        "key": "ctrl+x",
+        "mac": "cmd+x",
+        "when": "notebookEditorFocused && !inputFocus && notebookType == 'notebook.markdown'"
+      },
+      {
+        "command": "notebook.markdown.pasteCells",
+        "key": "ctrl+v",
+        "mac": "cmd+v",
+        "when": "notebookEditorFocused && !inputFocus && notebookType == 'notebook.markdown'"
+      }
+    ],
+    "semanticTokenTypes": [
+      {
+        "id": "blockRef",
+        "description": "A @{name} reference to a named block"
+      }
+    ],
+    "configurationDefaults": {
+      "editor.semanticTokenColorCustomizations": {
+        "rules": {
+          "blockRef": "#3794FF"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p .",
+    "watch": "tsc -watch -p ."
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/vscode": "^1.85.0",
+    "typescript": "^5.4.0"
+  }
+}
