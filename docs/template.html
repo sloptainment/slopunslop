@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title><!-- TITLE --></title>
+    <link rel="stylesheet" href="css/screen.css">
+    <script>
+      try {
+        const savedTheme = localStorage.getItem("theme");
+        if (savedTheme === "light" || savedTheme === "dark") {
+          document.documentElement.dataset.theme = savedTheme;
+        }
+      } catch {}
+    </script>
+  </head>
+  <body>
+    <button class="nav-toggle" aria-label="Contents and code blocks" aria-controls="sidebar" aria-expanded="false"></button>
+    <button class="theme-toggle" aria-label="Switch to dark mode"></button>
+    <div class="sidebar" id="sidebar">
+      <input type="checkbox" id="toc-toggle" class="panel-toggle" checked>
+      <input type="checkbox" id="index-toggle" class="panel-toggle" checked>
+      <nav class="panel contents" aria-labelledby="contents-title">
+        <label for="toc-toggle" class="panel-title" id="contents-title">Contents</label>
+        <div class="panel-scroll">
+          <!-- TOC -->
+        </div>
+      </nav>
+      <nav class="panel blocks" aria-labelledby="blocks-title">
+        <label for="index-toggle" class="panel-title" id="blocks-title">Code blocks</label>
+        <div class="panel-scroll">
+          <!-- INDEX -->
+        </div>
+      </nav>
+    </div>
+    <div class="page">
+      <main>
+        <!-- BODY -->
+      </main>
+      <!-- On paper, the list of code blocks stands behind the text. -->
+      <section class="print-index" aria-labelledby="print-index-title">
+        <h2 id="print-index-title">Index of code blocks</h2>
+        <p>All named blocks, in the order of the book. The number is the number of the block.</p>
+        <!-- INDEX -->
+      </section>
+    </div>
+    <!-- Prism 1.30.0 colours the Rust, TypeScript, C, TOML and shell code. See js/prism.LICENSE.
+         C builds on clike, so clike comes first. -->
+    <script src="js/prism-core.min.js" data-manual></script>
+    <script src="js/prism-rust.min.js"></script>
+    <script src="js/prism-clike.min.js"></script>
+    <script src="js/prism-javascript.min.js"></script>
+    <script src="js/prism-typescript.min.js"></script>
+    <script src="js/prism-c.min.js"></script>
+    <script src="js/prism-toml.min.js"></script>
+    <script src="js/prism-bash.min.js"></script>
+    <script>
+      // Theme toggle: follows the OS preference until the reader toggles it.
+      const themeToggle = document.querySelector(".theme-toggle");
+      const darkScheme = matchMedia("(prefers-color-scheme: dark)");
+      const isDarkMode = () => {
+        const chosenTheme = document.documentElement.dataset.theme;
+        if (chosenTheme === "dark") {
+          return true;
+        }
+        if (chosenTheme === "light") {
+          return false;
+        }
+        return darkScheme.matches;
+      };
+      const syncThemeButton = () => {
+        if (isDarkMode()) {
+          themeToggle.textContent = "\u2600\uFE0E";
+          themeToggle.setAttribute("aria-label", "Switch to light mode");
+        } else {
+          themeToggle.textContent = "\u263E\uFE0E";
+          themeToggle.setAttribute("aria-label", "Switch to dark mode");
+        }
+      };
+      themeToggle.onclick = () => {
+        let nextTheme;
+        if (isDarkMode()) {
+          nextTheme = "light";
+        } else {
+          nextTheme = "dark";
+        }
+        document.documentElement.dataset.theme = nextTheme;
+        try {
+          localStorage.setItem("theme", nextTheme);
+        } catch {}
+        syncThemeButton();
+      };
+      darkScheme.addEventListener("change", syncThemeButton);
+      syncThemeButton();
+      // Toggle button: on narrow windows it opens/closes the drawer (nav-open);
+      // on desktop it hides/shows the sidebar (nav-hidden).
+      const toggle = document.querySelector(".nav-toggle");
+      const narrow = matchMedia("(max-width: 62rem)");
+      const syncNavAria = () => {
+        let expanded;
+        if (narrow.matches) {
+          expanded = document.body.classList.contains("nav-open");
+        } else {
+          expanded = !document.body.classList.contains("nav-hidden");
+        }
+        toggle.setAttribute("aria-expanded", expanded);
+      };
+      const setNav = (open) => {
+        document.body.classList.toggle("nav-open", open);
+        syncNavAria();
+      };
+      toggle.onclick = () => {
+        if (narrow.matches) {
+          setNav(!document.body.classList.contains("nav-open"));
+        } else {
+          document.body.classList.toggle("nav-hidden");
+          syncNavAria();
+          measureAll();
+        }
+      };
+      narrow.addEventListener("change", syncNavAria);
+      syncNavAria();
+      document.onkeydown = (event) => {
+        if (event.key === "Escape" && narrow.matches) {
+          setNav(false);
+        }
+      };
+      document.body.addEventListener("click", (event) => {
+        if (narrow.matches && (event.target === document.body || event.target.closest(".sidebar a"))) {
+          setNav(false);
+        }
+      });
+      // Every heading gets a "#" link to itself. This runs first: the chapter
+      // and section headings lose their id to a mark or box below, and the link still finds it.
+      for (const heading of document.querySelectorAll("main h1, main h2, main h3, main h4")) {
+        const link = document.createElement("a");
+        link.className = "anchor";
+        link.href = "#" + heading.id;
+        link.textContent = "#";
+        link.setAttribute("aria-label", "Link to this heading");
+        heading.append(link);
+      }
+      // Chapter headings are sticky. Their anchors move to a mark that is not.
+      for (const heading of document.querySelectorAll("main > h2")) {
+        const mark = document.createElement("span");
+        mark.className = "chapter-mark";
+        mark.id = heading.id;
+        heading.removeAttribute("id");
+        heading.before(mark);
+      }
+      // Section headings (h3, h4) are sticky too. A sticky heading stays only inside
+      // its parent box, so each h3 and h4 gets a box that holds its text. The anchor
+      // moves to the box, so a link still scrolls to a heading that is stuck.
+      const main = document.querySelector("main");
+      let h3Box = null;
+      let h4Box = null;
+      for (const child of Array.from(main.children)) {
+        if (child.matches("h1, h2, .chapter-mark")) {
+          h3Box = null;
+          h4Box = null;
+          continue;
+        }
+        if (child.tagName === "H3") {
+          h3Box = document.createElement("div");
+          h3Box.className = "h3-box";
+          h3Box.id = child.id;
+          child.removeAttribute("id");
+          child.before(h3Box);
+          h3Box.append(child);
+          h4Box = null;
+          continue;
+        }
+        if (child.tagName === "H4" && h3Box !== null) {
+          h4Box = document.createElement("div");
+          h4Box.className = "h4-box";
+          h4Box.id = child.id;
+          child.removeAttribute("id");
+          h3Box.append(h4Box);
+          h4Box.append(child);
+          continue;
+        }
+        if (h4Box !== null) {
+          h4Box.append(child);
+        } else if (h3Box !== null) {
+          h3Box.append(child);
+        }
+      }
+      // Stuck: the mark has scrolled out at the top. The heading is cut to one
+      // line, and its margin takes the lost height so the text below stays put.
+      // (A scroll listener, not an IntersectionObserver: that one misses a jump
+      // from far above to far below.)
+      const marks = [...document.querySelectorAll(".chapter-mark")];
+      const headings = marks.map((mark) => mark.nextElementSibling);
+      // The room of a heading: its height and the gap below it, which is the
+      // larger of its own margin and the margin of the next element. Read it
+      // while the heading is not stuck.
+      const margin = (el, side) => parseFloat(getComputedStyle(el)[side]);
+      const room = (heading) => {
+        let nextElement = heading.nextElementSibling;
+        // A wrapped h3 collapses its top margin through .h3-box.
+        if (nextElement !== null && nextElement.classList.contains("h3-box")) {
+          nextElement = nextElement.firstElementChild;
+        }
+        const nextTopMargin = nextElement !== null ? margin(nextElement, "marginTop") : 0;
+        return heading.getBoundingClientRect().height + Math.max(margin(heading, "marginBottom"), nextTopMargin);
+      };
+      headings[0].classList.add("stuck");
+      const line = headings[0].getBoundingClientRect().height; // the height of a heading cut to one line
+      headings[0].classList.remove("stuck");
+      // Keep sticky h3/h4 offsets flush below the single-line stuck chapter heading.
+      document.documentElement.style.setProperty("--h2-height", line + "px");
+      const setStuck = (heading, stuck, full) => {
+        heading.classList.toggle("stuck", stuck);
+        heading.style.marginBottom = stuck ? `${full - line}px` : "";
+      };
+      const onScroll = () => {
+        const tops = marks.map((mark) => mark.getBoundingClientRect().top);
+        headings.forEach((heading, i) => {
+          const stuck = tops[i] < 0;
+          if (stuck !== heading.classList.contains("stuck")) setStuck(heading, stuck, stuck ? room(heading) : 0);
+        });
+      };
+      // The full height of a heading depends on the width. So on a resize, all
+      // headings are let go, measured in one go, and stuck again. Once per frame.
+      const measureAll = () => {
+        headings.forEach((heading) => setStuck(heading, false));
+        const fulls = headings.map(room);
+        const tops = marks.map((mark) => mark.getBoundingClientRect().top);
+        headings.forEach((heading, i) => setStuck(heading, tops[i] < 0, fulls[i]));
+      };
+      let queued = 0;
+      addEventListener("scroll", onScroll, { passive: true });
+      addEventListener("resize", () => {
+        queued ||= requestAnimationFrame(() => { queued = 0; measureAll(); });
+      });
+      measureAll();
+      // The browser may have scrolled to the heading before its anchor moved.
+      if (location.hash) {
+        document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
+      }
+      // Only the code between the references. data-manual stops the automatic
+      // run of Prism, which would turn the reference links into plain text.
+      const languages = {
+        rust: "rust",
+        ts: "typescript",
+        c: "c",
+        toml: "toml",
+        bash: "bash",
+      };
+      for (const [cssClass, languageName] of Object.entries(languages)) {
+        const selector = ".language-" + cssClass + " .cb-content";
+        for (const code of document.querySelectorAll(selector)) {
+          code.innerHTML = Prism.highlight(code.textContent, Prism.languages[languageName], languageName);
+        }
+      }
+    </script>
+    <!-- Marks the heading and the block at the reading line. After the script above. -->
+    <script src="js/follow.js"></script>
+  </body>
+</html>

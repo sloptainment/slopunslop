@@ -1,0 +1,961 @@
+@charset "utf-8";
+@import url("https://fonts.googleapis.com/css2?family=Cascadia+Mono:ital,wght@0,400..700;1,400..700&family=IBM+Plex+Serif:ital,wght@0,400;0,700;1,400;1,700&display=swap");
+/* ponytail: remote Google Fonts import adds a request waterfall and needs network; self-host Latin WOFF2 files in book/fonts/ when finalizing */
+/* Style of the woven book. Chapters, sections and code blocks get their numbers
+   from CSS counters. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --ink: #1d2430;
+  --muted: #55606e;
+  --rule: #d5dbe3;
+  --panel: #f5f7fa;
+  --head: #e6ecf3;
+  --accent: #1f5f99;
+  --sample: #fdf6ea;
+  --sample-head: #fbe9d0;
+  --current: #cfe2f5;
+  --scrollbar: #aab4c2;
+  --ref-bg: #dcebf8;
+  --tok-namespace: #42566e;
+  --tok-keyword: #0b62a8;
+  --tok-string: #3f6f00;
+  --tok-number: #990055;
+  --tok-function: #a8264a;
+  --tok-class: #7a4a00;
+  --tok-macro: #6b3fa0;
+  --tok-operator: #7d5a2a;
+  --heading: "IBM Plex Serif", "Source Serif 4", "Noto Serif", "DejaVu Serif", Georgia, serif;
+  --serif: "IBM Plex Serif", "Source Serif 4", "Noto Serif", "DejaVu Serif", Georgia, serif;
+  /* Heights of the sticky headings. Each stuck heading sits below the ones above
+     it, so these sums set the "top" of the next level. The script overrides
+     --h2-height from the measured single-line chapter heading. */
+  --h2-height: 2.5rem;
+  --h3-height: 1.85rem;
+  --h4-height: 1.55rem;
+  --mono: "Cascadia Mono", "Source Code Pro", "JetBrains Mono", "Noto Sans Mono", "DejaVu Sans Mono", monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+@media screen and (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #141820;
+    --ink: #e3e8f0;
+    --muted: #9aa5b5;
+    --rule: #333d4d;
+    --panel: #1b212c;
+    --head: #232b38;
+    --accent: #6eb4f7;
+    --sample: #241f16;
+    --sample-head: #31291d;
+    --current: #26405d;
+    --scrollbar: #4f5b6e;
+    --ref-bg: #1f344d;
+    --tok-namespace: #9eb3cc;
+    --tok-keyword: #6eb4f7;
+    --tok-string: #8fcf5c;
+    --tok-number: #f080b8;
+    --tok-function: #f2889f;
+    --tok-class: #e3b05d;
+    --tok-macro: #c39df0;
+    --tok-operator: #d4a96a;
+  }
+}
+
+@media screen {
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #141820;
+    --ink: #e3e8f0;
+    --muted: #9aa5b5;
+    --rule: #333d4d;
+    --panel: #1b212c;
+    --head: #232b38;
+    --accent: #6eb4f7;
+    --sample: #241f16;
+    --sample-head: #31291d;
+    --current: #26405d;
+    --scrollbar: #4f5b6e;
+    --ref-bg: #1f344d;
+    --tok-namespace: #9eb3cc;
+    --tok-keyword: #6eb4f7;
+    --tok-string: #8fcf5c;
+    --tok-number: #f080b8;
+    --tok-function: #f2889f;
+    --tok-class: #e3b05d;
+    --tok-macro: #c39df0;
+    --tok-operator: #d4a96a;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  /* The script keeps the text below a sticky heading in place by itself. The
+     browser moving the scroll too would make the headings jitter. */
+  overflow-anchor: none;
+  display: grid;
+  grid-template-columns: 19rem minmax(0, 1fr);
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--serif);
+  font-size: 15.5px;
+  line-height: 1.45;
+}
+
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+a:hover,
+a:focus-visible {
+  text-decoration: underline;
+}
+
+/* Sidebar: the contents above, the code blocks below. Each part scrolls on its
+   own. */
+
+.sidebar {
+  position: sticky;
+  top: 0;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  border-right: 1px solid var(--rule);
+  background: var(--panel);
+  font-size: 0.82rem;
+  line-height: 1.3;
+}
+
+/* Visually hidden checkboxes collapse the sidebar panels without JavaScript. */
+.panel-toggle {
+  position: fixed;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Open panels share the height in equal halves; a collapsed one shrinks to
+   its title bar so the other gets the remaining room. */
+.panel {
+  display: flex;
+  flex: 0 0 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+#toc-toggle:checked ~ .contents,
+#index-toggle:checked ~ .blocks {
+  flex: 1 1 0;
+}
+
+.panel + .panel {
+  border-top: 3px solid var(--rule);
+}
+
+.panel-title {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0.45rem 0.85rem 0.35rem;
+  border-bottom: 1px solid var(--rule);
+  font-weight: bold;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.panel-title::before {
+  content: "\25B8";
+  font-size: 0.8em;
+}
+
+#toc-toggle:checked ~ .contents .panel-title::before,
+#index-toggle:checked ~ .blocks .panel-title::before {
+  content: "\25BE";
+}
+
+#toc-toggle:focus-visible ~ .contents .panel-title,
+#index-toggle:focus-visible ~ .blocks .panel-title {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+#toc-toggle:not(:checked) ~ .contents .panel-scroll,
+#index-toggle:not(:checked) ~ .blocks .panel-scroll {
+  display: none;
+}
+
+#toc-toggle:not(:checked) ~ .contents .panel-title,
+#index-toggle:not(:checked) ~ .blocks .panel-title {
+  border-bottom: 0;
+}
+
+.panel-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  /* At the end of this list, the wheel must not move the page. */
+  overscroll-behavior: contain;
+  padding: 0.4rem 0.85rem 0.75rem;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar) var(--panel);
+}
+
+/* Table of contents */
+
+.contents ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.contents li {
+  margin: 0.12rem 0;
+}
+
+/* Level 1: the title of the book. */
+.toc > li > a {
+  font-weight: bold;
+}
+
+/* Level 2: chapters. */
+.toc > li > ol {
+  counter-reset: toc-chapter;
+}
+
+.toc > li > ol > li {
+  margin-top: 0.3rem;
+}
+
+.toc > li > ol > li {
+  counter-increment: toc-chapter;
+}
+
+.toc > li > ol > li > a::before {
+  content: counter(toc-chapter) "\2002";
+  color: var(--muted);
+}
+
+/* Level 3: sections. */
+.toc > li > ol > li > ol {
+  counter-reset: toc-section;
+  padding-left: 1.15rem;
+}
+
+.toc > li > ol > li > ol > li {
+  counter-increment: toc-section;
+}
+
+.toc > li > ol > li > ol > li > a::before {
+  content: counter(toc-chapter) "." counter(toc-section) "\2002";
+  color: var(--muted);
+}
+
+/* Deeper levels: each one steps in. */
+.contents ol ol ol {
+  padding-left: 0.9rem;
+}
+
+/* Text */
+
+.page {
+  min-width: 0;
+  padding: 0.75rem 2rem 3rem;
+}
+
+main {
+  max-width: 56em;
+  margin: 0 auto;
+  counter-reset: chapter block sample;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  font-family: var(--heading);
+  line-height: 1.2;
+}
+
+h1 {
+  font-size: 1.8rem;
+  margin: 0.6rem 0 1rem;
+}
+
+h2 {
+  font-size: 1.4rem;
+  margin: 2.2rem 0 0.7rem;
+  padding-bottom: 0.2rem;
+  border-bottom: 2px solid var(--ink);
+}
+
+h3 {
+  font-size: 1.1rem;
+  margin: 1.4rem 0 0.45rem;
+}
+
+h4 {
+  font-size: 0.98rem;
+  margin: 1.1rem 0 0.4rem;
+}
+
+h5,
+h6 {
+  font-size: 0.92rem;
+  margin: 0.9rem 0 0.35rem;
+}
+
+/* The heading of a chapter stays at the top of the window until the next one
+   covers it. While it sticks, it is cut to one line, so each covers the one
+   before it. Before that, it shows in full.
+
+   A link cannot scroll to an element that is stuck already. So the script of the
+   template moves the anchor of each chapter to an empty mark just above the
+   heading, and gives the heading the class "stuck" once the mark has scrolled
+   out at the top. Without the script, there is no mark, and no heading sticks. */
+.chapter-mark {
+  display: block;
+  margin-top: 1.8rem;
+}
+
+.chapter-mark + h2 {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  margin-top: 0;
+  padding-top: 0.4rem;
+  background: var(--bg);
+}
+
+/* The script sets margin-bottom so that the text below does not jump when the
+   heading becomes shorter. */
+@media screen {
+  .chapter-mark + h2.stuck {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    /* The room of the "#" link, which sits at the right edge. */
+    padding-right: 1.6em;
+  }
+
+  .stuck > .anchor {
+    position: absolute;
+    right: 0;
+    text-indent: 0;
+    opacity: 0.5;
+  }
+
+  .stuck:hover > .anchor {
+    opacity: 1;
+  }
+}
+
+/* The "#" link after a heading. It shows when the pointer is on the heading, and
+   always where there is no pointer to hover with. */
+.anchor {
+  margin-left: 0.4em;
+  font-weight: normal;
+  opacity: 0;
+}
+
+:is(h1, h2, h3, h4):hover > .anchor,
+.anchor:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .anchor {
+    opacity: 0.5;
+  }
+}
+
+/* The headings of sections (h3) and subsections (h4) stick below the chapter
+   heading. The script of the template puts each one in a box (.h3-box,
+   .h4-box) with the text up to the next heading. The heading leaves the window
+   when its box ends. A higher level has a higher z-index, so that a heading
+   that leaves slides under the one above it.
+
+   The anchor is on the box, so a link scrolls the box to the place below the
+   headings above it. */
+.h3-box {
+  scroll-margin-top: var(--h2-height);
+}
+
+.h4-box {
+  scroll-margin-top: calc(var(--h2-height) + var(--h3-height));
+}
+
+.h3-box > h3,
+.h4-box > h4 {
+  position: sticky;
+  overflow: hidden;
+  background: var(--bg);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.h3-box > h3 {
+  top: var(--h2-height);
+  z-index: 2;
+  height: var(--h3-height);
+  padding-top: 0.25rem;
+}
+
+.h4-box > h4 {
+  top: calc(var(--h2-height) + var(--h3-height));
+  z-index: 1;
+  height: var(--h4-height);
+  padding-top: 0.15rem;
+}
+
+/* A jump to a block or a figure must end below the headings that stick. */
+.code-block,
+main h5,
+main h6,
+figure,
+span[id] {
+  scroll-margin-top: calc(var(--h2-height) + var(--h3-height) + var(--h4-height) + 0.5rem);
+}
+
+/* Chapter and section numbers, as in the contents. The number is a box of its
+   own, and the lines of the title hang beside it. */
+main > h2 {
+  counter-increment: chapter;
+  counter-reset: section;
+}
+
+main > h2,
+main > h2 ~ h3,
+main > h2 ~ .h3-box > h3 {
+  padding-left: var(--num);
+  text-indent: calc(-1 * var(--num));
+}
+
+main > h2 {
+  --num: 1.5em;
+}
+
+main > h2 ~ h3,
+main > h2 ~ .h3-box > h3 {
+  --num: 2.4em;
+  counter-increment: section;
+}
+
+main > h2::before,
+main > h2 ~ h3::before,
+main > h2 ~ .h3-box > h3::before {
+  display: inline-block;
+  width: var(--num);
+  text-indent: 0;
+  color: var(--accent);
+}
+
+main > h2::before {
+  content: counter(chapter);
+}
+
+main > h2 ~ h3::before,
+main > h2 ~ .h3-box > h3::before {
+  content: counter(chapter) "." counter(section);
+}
+
+p,
+ul,
+ol {
+  margin: 0.5rem 0;
+}
+
+tt {
+  font-family: var(--mono);
+  font-size: 0.84em;
+  background: var(--panel);
+  padding: 0.03em 0.18em;
+  border-radius: 3px;
+  overflow-wrap: anywhere;
+}
+
+tt .pre {
+  white-space: pre-wrap;
+}
+
+table.docutils {
+  width: 100%;
+  margin: 0.75rem 0;
+  border: 0;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+table.docutils th,
+table.docutils td {
+  border: 1px solid var(--rule);
+  padding: 0.22rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+table.docutils th {
+  background: var(--head);
+}
+
+blockquote.markdown-quote {
+  margin: 0.65rem 1.1rem;
+  padding: 0.05rem 0.8rem;
+  border-left: 3px solid var(--rule);
+  color: var(--muted);
+}
+
+blockquote.markdown-quote p {
+  margin: 0.3rem 0;
+}
+
+figure {
+  margin: 1rem auto;
+}
+
+figure img {
+  max-width: 100%;
+  height: auto;
+}
+
+figcaption {
+  margin-top: 0.3rem;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* Code blocks */
+
+.code-block {
+  margin: 0.8rem 0;
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+.code-block[id] {
+  counter-increment: block;
+}
+
+.block-title {
+  padding: 0.22rem 0.65rem;
+  border-bottom: 1px solid var(--rule);
+  background: var(--head);
+  font-size: 0.85rem;
+  font-weight: bold;
+  overflow-wrap: anywhere;
+}
+
+.block-title::before {
+  content: counter(block) "\2002\B7\2002";
+  color: var(--muted);
+  font-weight: normal;
+}
+
+/* A block without a name is a sample: the output of a command. */
+.code-block:not([id]) {
+  counter-increment: sample;
+  background: var(--sample);
+}
+
+.code-block:not([id])::before {
+  content: "Sample " counter(sample);
+  display: block;
+  padding: 0.22rem 0.65rem;
+  border-bottom: 1px solid var(--rule);
+  background: var(--sample-head);
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.code-block pre {
+  margin: 0;
+  padding: 0.5rem 0.65rem;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  line-height: 1.38;
+  tab-size: 4;
+}
+
+.code-block code {
+  font-family: inherit;
+}
+
+/* Output of a command wraps, so that nothing hides to the right. */
+.code-block:not([id]) pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cb-reference a {
+  font-style: italic;
+  background: var(--ref-bg);
+  border-radius: 3px;
+}
+
+.used-by {
+  padding: 0.2rem 0.65rem;
+  border-top: 1px solid var(--rule);
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+/* The links are separated by a comma. A file link has font-size 0 (see the
+   USED-BY NUMBERS below), so the comma sets its own size. */
+.used-by a:not(:last-child)::after {
+  content: ",";
+  font-size: 0.76rem;
+}
+
+.code-block:target {
+  outline: 3px solid var(--accent);
+}
+
+/* Index of code blocks. Its order is the order of the blocks, so the same
+   count gives the same numbers. */
+
+.block-index {
+  counter-reset: indexed;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  line-height: 1.3;
+}
+
+/* The copy of the list for paper. */
+.print-index {
+  display: none;
+}
+
+.block-index li {
+  counter-increment: indexed;
+  display: flex;
+  gap: 0.4rem;
+  margin: 0.1rem 0;
+  break-inside: avoid;
+}
+
+.block-index li::before {
+  content: counter(indexed);
+  flex: 0 0 1.9rem;
+  text-align: right;
+  color: var(--muted);
+}
+
+.block-index a {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* Where the reader is. js/follow.js sets aria-current on one link in each list. */
+.contents a[aria-current],
+.block-index a[aria-current] {
+  background: var(--current);
+  box-shadow: 0 0 0 0.15rem var(--current);
+  border-radius: 3px;
+  color: var(--ink);
+}
+
+/* Colours of the Rust and TypeScript tokens that Prism marks. Each colour has a contrast of
+   at least 4.5 to 1 on the block background. The themes that come with Prism
+   are not used, because they also set fonts, spacing and backgrounds. */
+
+.token.comment {
+  color: var(--muted);
+  font-style: italic;
+}
+
+.token.punctuation {
+  color: var(--muted);
+}
+
+.token.namespace {
+  color: var(--tok-namespace);
+}
+
+.token.keyword,
+.token.boolean {
+  color: var(--tok-keyword);
+}
+
+.token.string,
+.token.char,
+.token.attr-name {
+  color: var(--tok-string);
+}
+
+.token.number,
+.token.constant,
+.token.symbol {
+  color: var(--tok-number);
+}
+
+.token.function {
+  color: var(--tok-function);
+}
+
+.token.class-name {
+  color: var(--tok-class);
+}
+
+.token.macro,
+.token.variable {
+  color: var(--tok-macro);
+}
+
+.token.operator {
+  color: var(--tok-operator);
+}
+
+/* Keep room for the desktop toggle button beside the Contents title. */
+.contents .panel-title {
+  padding-right: 2.5rem;
+}
+
+/* Desktop: allow hiding the sidebar so the page fills the window. */
+
+body.nav-hidden {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+body.nav-hidden .sidebar {
+  display: none;
+}
+
+/* Toggle buttons: nav toggle sits beside the Contents title on desktop (or
+   top-left when hidden) and bottom-right on narrow windows. Theme toggle stays
+   fixed at the top right. */
+
+.nav-toggle,
+.theme-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: fixed;
+  top: 0.2rem;
+  z-index: 12;
+  width: 1.65rem;
+  height: 1.65rem;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 0.92rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.nav-toggle {
+  left: calc(19rem - 2.15rem);
+}
+
+.theme-toggle {
+  right: 0.5rem;
+}
+
+body.nav-hidden .nav-toggle {
+  left: 0.4rem;
+}
+
+.nav-toggle::before {
+  content: "\2630";
+}
+
+.nav-toggle[aria-expanded="true"]::before {
+  content: "\2715";
+}
+
+/* Narrow windows: the sidebar is a drawer that slides in over the text. */
+
+@media (max-width: 62rem) {
+  body {
+    display: block;
+  }
+
+  .sidebar,
+  body.nav-hidden .sidebar {
+    display: flex;
+    position: fixed;
+    inset: 0 auto 0 0;
+    z-index: 11;
+    width: min(19rem, 80vw);
+    height: 100dvh;
+    transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 0.2s ease, visibility 0s 0.2s;
+    box-shadow: 0 0 1rem rgba(0, 0, 0, 0.25);
+  }
+
+  .nav-open .sidebar {
+    transform: none;
+    visibility: visible;
+    transition: transform 0.2s ease;
+  }
+
+  /* Dim the text behind the open drawer. A click on it closes the drawer. */
+  .nav-open::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    background: rgba(0, 0, 0, 0.4);
+  }
+
+  .nav-toggle,
+  body.nav-hidden .nav-toggle {
+    top: auto;
+    left: auto;
+    right: 1rem;
+    bottom: 1rem;
+    width: 3rem;
+    height: 3rem;
+    border-radius: 50%;
+    font-size: 1.5rem;
+    box-shadow: 0 1px 6px rgba(0, 0, 0, 0.3);
+  }
+
+  .theme-toggle {
+    top: 0.5rem;
+    z-index: 9;
+  }
+
+  .page {
+    padding: 0.75rem 0.85rem 4rem;
+  }
+}
+
+@media print {
+  :root,
+  :root[data-theme="dark"] {
+    color-scheme: light;
+  }
+
+  .panel-toggle,
+  .nav-toggle,
+  .theme-toggle,
+  .anchor {
+    display: none;
+  }
+
+  body {
+    display: block;
+    font-size: 10.5pt;
+  }
+
+  /* On paper, nothing scrolls: the contents come first, the list of code
+     blocks comes last. */
+  .sidebar,
+  body.nav-hidden .sidebar {
+    display: block;
+    position: static;
+    height: auto;
+    border: 0;
+    background: none;
+    break-after: page;
+  }
+
+  .panel {
+    display: block;
+  }
+
+  .panel-scroll,
+  #toc-toggle:not(:checked) ~ .contents .panel-scroll {
+    display: block;
+    overflow: visible;
+  }
+
+  .panel-title::before {
+    content: none;
+  }
+
+  #toc-toggle:not(:checked) ~ .contents .panel-title {
+    border-bottom: 1px solid var(--rule);
+  }
+
+  .blocks {
+    display: none;
+  }
+
+  .print-index {
+    display: block;
+  }
+
+  .print-index .block-index {
+    columns: 22rem;
+    column-gap: 2rem;
+    font-size: 0.82rem;
+  }
+
+  .page {
+    padding: 0;
+  }
+
+  main {
+    max-width: none;
+  }
+
+  .chapter-mark + h2,
+  .h3-box > h3,
+  .h4-box > h4 {
+    position: static;
+    height: auto;
+    overflow: visible;
+    white-space: normal;
+  }
+
+  .h3-box > h3,
+  .h4-box > h4 {
+    padding-top: 0;
+  }
+
+  .code-block pre {
+    white-space: pre-wrap;
+    overflow: visible;
+  }
+
+  h2,
+  h3,
+  h4,
+  .block-title {
+    break-after: avoid;
+  }
+
+  figure {
+    break-inside: avoid;
+  }
+
+  .code-block:target {
+    outline: 0;
+  }
+
+  .contents a[aria-current] {
+    background: none;
+    box-shadow: none;
+  }
+}
+
+/* USED-BY NUMBERS
+   A CSS counter cannot read the number of another block. So each block that a
+   "Used by" line names gets its number written in a rule below. A file also
+   loses its leading slash. */
