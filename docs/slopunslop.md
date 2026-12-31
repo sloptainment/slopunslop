@@ -132,9 +132,44 @@ run:
 package:
 	npx vsce package
 
-tangle: docs/slopunslop.md
-	$(NAILIT) tangle $< .
+tangle: docs/slopunslop.md docs/slopunslop-jetbrains.md
+	$(NAILIT) tangle docs/slopunslop.md .
+	$(NAILIT) tangle docs/slopunslop-jetbrains.md .
+
+jetbrains:
+	cd jetbrains && ./gradlew buildPlugin
+
+.PHONY: run package tangle jetbrains
 ```
+
+## one core, two editors
+
+there's also a JetBrains version, and nobody wants to keep two copies of tangle in sync. so the program is cut in three:
+
+* `/src/core.ts` is everything that's only about the *text*: finding fences, references, tangling, weaving, planning a split or a merge, what the MCP tools say. it imports nothing, not even `vscode`
+* `/src/extension.ts` is the VS Code half: panels, commands, and asking language servers for things
+* `/src/bridge.ts` is the same core for an editor that only has a string to offer. the JetBrains plugin runs the compiled `core.js` and `bridge.js` as they are, see `slopunslop-jetbrains.md`
+
+**if it can be decided by looking at the text, it goes in the core.** then both editors get it.
+
+the core never sees a real `vscode.NotebookCell`, it only asks for something that looks enough like one:
+
+```ts interface Cell
+export const CellKind = { Markup: 1, Code: 2 } as const; // same numbers as vscode.NotebookCellKind
+
+export interface Notebook<C> {
+  getCells(): readonly C[];
+}
+export interface Cell {
+  readonly index: number;
+  readonly kind: number;
+  readonly metadata: { readonly [key: string]: any };
+  readonly document: { readonly languageId: string; getText(): string };
+  readonly notebook: Notebook<this>;
+}
+```
+
+`vscode.NotebookCell` fits that shape without any wrapping. the functions take a `C extends Cell` and give the same `C` back, so on the VS Code side you put real cells in and get real cells out.
 
 ## the entry point
 
@@ -270,20 +305,29 @@ you can open a markdown file as a notebook by right clicking and selecting "open
 let's start here because this part's easy: just dump the markdown and wrap the code blocks, done
 
 ```ts function serializeNotebook(data)
-const parts = data.cells.map((cell) => {
-  if (cell.kind === vscode.NotebookCellKind.Markup) {
-    return cell.value;
+const cells = data.cells.map((cell) => ({
+  kind: cell.kind,
+  text: cell.value,
+  languageId: cell.languageId,
+  title: getCellTitle(cell)
+}));
+return new TextEncoder().encode(serializeCells(cells));
+```
+
+```ts function serializeCells(cells)
+const parts = cells.map((cell) => {
+  if (cell.kind === CellKind.Markup) {
+    return cell.text;
   }
 
   // code blocks
-  const title = getCellTitle(cell);
   const language = formatFenceLanguage(cell.languageId);
-  const titleSuffix = title ? " " + title : "";
+  const titleSuffix = cell.title ? " " + cell.title : "";
 
-  return `\`\`\`${language}${titleSuffix}\n${cell.value}\n\`\`\``;
+  return `\`\`\`${language}${titleSuffix}\n${cell.text}\n\`\`\``;
 });
 
-return new TextEncoder().encode(parts.join("\n\n") + "\n");
+return parts.join("\n\n") + "\n";
 ```
 
 each cell's code block has a title in a custom type:
@@ -320,12 +364,45 @@ return languageId;
 
 ```ts function deserializeNotebook(content)
 const source = new TextDecoder().decode(content);
-const cells: vscode.NotebookCellData[] = [];
+const cells = parseCells(source).map((parsed) => {
+  const cell = new vscode.NotebookCellData(
+    parsed.kind,
+    parsed.text,
+    parsed.languageId
+  );
+  if (parsed.title) {
+    cell.metadata = { title: parsed.title };
+  }
+  return cell;
+});
+return new vscode.NotebookData(cells);
+```
+
+the core remembers where in the file every cell came from. VS Code doesn't care, but an editor that works on the file itself does:
+
+```ts interface ParsedCell
+export interface CellSource {
+  kind: number;
+  text: string;
+  languageId: string;
+  title?: string;
+}
+export interface ParsedCell extends CellSource {
+  start: number; // the whole cell, with its fences
+  end: number;
+  textStart: number; // only what's in `text`
+  textEnd: number;
+  infoEnd: number; // right after the language
+}
+```
+
+```ts function parseCells(source)
+const cells: ParsedCell[] = [];
 let lastIndex = 0;
 
 @{populate cells}
 
-return new vscode.NotebookData(cells);
+return cells;
 ```
 
 the fence regex should cleanly match:
@@ -338,39 +415,49 @@ the loop ends at 1 cell before the end so what's left is pushed as well
 const fence = /^```(\S*)[ \t]*([^\n]*)\n([\s\S]*?)^```$/gm;
 
 for (const match of source.matchAll(fence)) {
-  pushMarkupCellIfNotEmpty(cells, source.slice(lastIndex, match.index));
+  pushMarkupCellIfNotEmpty(cells, source, lastIndex, match.index);
   @{push a code cell for the fence}
   lastIndex = match.index + match[0].length;
 }
-pushMarkupCellIfNotEmpty(cells, source.slice(lastIndex));
+pushMarkupCellIfNotEmpty(cells, source, lastIndex, source.length);
 ```
 
-```ts function pushMarkupCellIfNotEmpty(cells, text)
-const trimmedText = text.trim();
-if (trimmedText.length > 0) {
-  cells.push(
-    new vscode.NotebookCellData(
-      vscode.NotebookCellKind.Markup,
-      trimmedText,
-      "markdown"
-    )
-  );
+```ts function pushMarkupCellIfNotEmpty(cells, source, from, to)
+const raw = source.slice(from, to);
+const text = raw.trim();
+if (text.length > 0) {
+  const start = from + (raw.length - raw.trimStart().length);
+  const end = start + text.length;
+  cells.push({
+    kind: CellKind.Markup,
+    text,
+    languageId: "markdown",
+    start,
+    end,
+    textStart: start,
+    textEnd: end,
+    infoEnd: start
+  });
 }
 ```
 
 as in the format, code blocks actually define the language of the block, the block's title, and the code itself
 
 ```ts push a code cell for the fence
-const [, language, title, code] = match;
-const cell = new vscode.NotebookCellData(
-  vscode.NotebookCellKind.Code,
-  code.replace(/\n$/, ""),
-  language || "plaintext"
-);
-if (title) {
-  cell.metadata = { title };
-}
-cells.push(cell);
+const [whole, language, title, code] = match;
+const text = code.replace(/\n$/, "");
+const textStart = match.index + whole.length - "```".length - code.length;
+cells.push({
+  kind: CellKind.Code,
+  text,
+  languageId: language || "plaintext",
+  title: title || undefined,
+  start: match.index,
+  end: match.index + whole.length,
+  textStart,
+  textEnd: textStart + text.length,
+  infoEnd: match.index + "```".length + language.length
+});
 ```
 
 ### register the serializer
@@ -438,7 +525,7 @@ if (!title) {
   return [];
 }
 
-const result: vscode.NotebookCell[] = [];
+const result: C[] = [];
 const seenIndexes = new Set<number>();
 for (const reference of referenceLines(cell.notebook, title)) {
   const otherCell = reference.cell;
@@ -523,6 +610,18 @@ so you can type in `@`, `{`, and then you can pick out a reference to add in the
 const BLOCK_REF_TRIGGER = /@\{([^}]*)$/;
 ```
 
+```ts function completeBlockName(notebook, linePrefix)
+const triggerMatch = linePrefix.match(BLOCK_REF_TRIGGER);
+if (!triggerMatch) {
+  return undefined;
+}
+const typed = triggerMatch[1];
+const names = getNamedCodeCells(notebook)
+  .map((entry) => entry.title)
+  .filter((title) => title.startsWith(typed));
+return { typed, names };
+```
+
 ```ts function BlockRefCompletionProvider.provideCompletionItems(document, position)
 const owningCell = findOwningCell(document);
 if (!owningCell) {
@@ -531,19 +630,15 @@ if (!owningCell) {
 const linePrefix = document.getText(
   new vscode.Range(position.line, 0, position.line, position.character)
 );
-const triggerMatch = linePrefix.match(BLOCK_REF_TRIGGER);
-if (!triggerMatch) {
+const completion = completeBlockName(owningCell.notebook, linePrefix);
+if (!completion) {
   return undefined;
 }
-const typedPrefix = triggerMatch[1];
-const replaceStart = position.translate(0, -typedPrefix.length);
+const replaceStart = position.translate(0, -completion.typed.length);
 const completionItems: vscode.CompletionItem[] = [];
-for (const entry of getNamedCodeCells(owningCell.notebook)) {
-  if (!entry.title.startsWith(typedPrefix)) {
-    continue;
-  }
+for (const name of completion.names) {
   const item = new vscode.CompletionItem(
-    entry.title,
+    name,
     vscode.CompletionItemKind.Reference
   );
   item.range = new vscode.Range(replaceStart, position);
@@ -1150,13 +1245,13 @@ return "";
 
 ```ts function referenceLines(notebook, name)
 const found: Array<{
-  cell: vscode.NotebookCell;
+  cell: C;
   start: number;
   end: number;
   indent: string;
 }> = [];
 for (const cell of notebook.getCells()) {
-  if (cell.kind !== vscode.NotebookCellKind.Code) {
+  if (cell.kind !== CellKind.Code) {
     continue;
   }
   const text = cell.document.getText();
@@ -1200,9 +1295,9 @@ return mentionCount;
 ```
 
 ```ts function getNamedCodeCells(notebook)
-const namedCells: Array<{ cell: vscode.NotebookCell; title: string }> = [];
+const namedCells: Array<{ cell: C; title: string }> = [];
 for (const cell of notebook.getCells()) {
-  if (cell.kind !== vscode.NotebookCellKind.Code) {
+  if (cell.kind !== CellKind.Code) {
     continue;
   }
   const title = getCellTitle(cell);
@@ -1214,7 +1309,7 @@ return namedCells;
 ```
 
 ```ts function getFileRootCells(notebook)
-const rootBlocks: Array<{ cell: vscode.NotebookCell; title: string }> = [];
+const rootBlocks: Array<{ cell: C; title: string }> = [];
 const seenTitles = new Set<string>();
 for (const entry of getNamedCodeCells(notebook)) {
   if (!entry.title.startsWith("/") || seenTitles.has(entry.title)) {
@@ -1311,35 +1406,60 @@ return undefined;
 
 ```ts function editCellTitle(cell)
 const notebook = cell.notebook;
-const currentTitle = getCellTitle(cell) ?? "";
+const plan = planRename(cell); // counts the mentions before the edit, not after
+const currentTitle = plan.currentTitle;
 const referenceLocations = currentTitle
   ? referenceRanges(notebook, currentTitle)
   : [];
 
 @{prompt for renamed block title}
-const mentionsBefore = currentTitle ? mentions(notebook, currentTitle) : 0; // counted before the edit, not after
 @{update references to renamed block}
 @{update cell metadata with new title}
-@{report rename outcome}
+if (referenceLocations.length > 0) {
+  vscode.window.showInformationMessage(`Program Notebook: ${plan.done}`);
+}
+```
+
+```ts function planRename(cell)
+const currentTitle = getCellTitle(cell) ?? "";
+const references = currentTitle
+  ? referenceLines(cell.notebook, currentTitle)
+  : [];
+const count = references.length;
+const emptyMessage =
+  count > 0
+    ? `This block is used ${pluralize(count, "time")}: it needs a name`
+    : undefined;
+const prompt =
+  count > 0
+    ? `Block title (renames ${pluralize(count, "reference")})`
+    : "Block title";
+const left = currentTitle ? mentions(cell.notebook, currentTitle) - count : 0;
+const done =
+  `renamed the block and ${pluralize(count, "reference")}.` +
+  otherMentions(left, currentTitle);
+return { currentTitle, references, prompt, emptyMessage, done };
+```
+
+```ts function otherMentions(count, title)
+if (count <= 0) {
+  return "";
+}
+return (
+  ` ${pluralize(count, "other mention")} of ` +
+  `\@{${title}} (prose or an escape) left as they are.`
+);
 ```
 
 ```ts prompt for renamed block title
-const emptyMessage =
-  referenceLocations.length > 0
-    ? `This block is used ${pluralize(referenceLocations.length, "time")}: it needs a name`
-    : undefined;
-const promptText =
-  referenceLocations.length > 0
-    ? `Block title (renames ${pluralize(referenceLocations.length, "reference")})`
-    : "Block title";
 const input = await vscode.window.showInputBox({
-  prompt: promptText,
+  prompt: plan.prompt,
   value: currentTitle,
   validateInput: (candidate) =>
     validateNewBlockName(notebook, candidate, {
       currentTitle,
       currentCell: cell,
-      emptyMessage
+      emptyMessage: plan.emptyMessage
     })
 });
 if (input === undefined) {
@@ -1381,21 +1501,6 @@ if (!appliedTitle) {
     `Program Notebook: ${referenceLocations.length} reference(s) now say "${newTitle}", but the block title was not changed.`
   );
   return;
-}
-```
-
-```ts report rename outcome
-if (referenceLocations.length > 0) {
-  const remainingMentions = mentionsBefore - referenceLocations.length;
-  let message =
-    `Program Notebook: renamed the block and ` +
-    `${pluralize(referenceLocations.length, "reference")}.`;
-  if (remainingMentions > 0) {
-    message +=
-      ` ${pluralize(remainingMentions, "other mention")} of ` +
-      `\@{${currentTitle}} (prose or an escape) left as they are.`;
-  }
-  vscode.window.showInformationMessage(message);
 }
 ```
 
@@ -1547,7 +1652,7 @@ vscode.commands.registerCommand(@{tangle command}, tangleNotebook)
 if `slopunslop.templateHtml` is empty, a built-in standalone HTML template with inline CSS and no scripts is used.
 
 ```ts constant DEFAULT_WEAVE_TEMPLATE
-const DEFAULT_WEAVE_TEMPLATE = `<!DOCTYPE html>
+export const DEFAULT_WEAVE_TEMPLATE = `<!DOCTYPE html>
 <html lang="en">
   <head>
     <meta charset="utf-8">
@@ -2153,7 +2258,7 @@ code {
 ```
 
 ```ts interface WeaveBlock
-interface WeaveBlock {
+export interface WeaveBlock {
   kind: "prose" | "code";
   content: string;
   name: string;
@@ -2731,7 +2836,6 @@ if (!notebook) {
 
 @{load custom weave template if configured}
 @{pick weave output file}
-@{collect notebook cells as weave blocks}
 @{write woven HTML and report status}
 ```
 
@@ -2782,12 +2886,11 @@ if (!destinationUri) {
 }
 ```
 
-```ts collect notebook cells as weave blocks
+```ts function weaveNotebookCells(cells, template, title)
 const blocks: WeaveBlock[] = [];
-const cells = notebook.getCells();
 for (let index = 0; index < cells.length; index++) {
   const cell = cells[index];
-  if (cell.kind === vscode.NotebookCellKind.Markup) {
+  if (cell.kind === CellKind.Markup) {
     blocks.push({
       kind: "prose",
       content: cell.document.getText(),
@@ -2795,27 +2898,35 @@ for (let index = 0; index < cells.length; index++) {
       language: ""
     });
   } else {
-    const title = getCellTitle(cell) ?? "";
+    const name = getCellTitle(cell) ?? "";
     const language = formatFenceLanguage(cell.document.languageId);
     blocks.push({
       kind: "code",
       content: cell.document.getText(),
-      name: title,
+      name,
       language
     });
   }
 }
+const woven = weaveBlocks(blocks);
+return {
+  html: applyHtmlTemplate(woven.html, template, title),
+  missing: Array.from(new Set(woven.missingReferences))
+};
 ```
 
 ```ts write woven HTML and report status
-const weaveResult = weaveBlocks(blocks);
 const documentTitle = notebook.uri.scheme === "file"
   ? path.basename(notebook.uri.fsPath)
   : path.posix.basename(notebook.uri.path) || "notebook.md";
-const fullHtml = applyHtmlTemplate(weaveResult.html, inputTemplate, documentTitle);
+const woven = weaveNotebookCells(
+  notebook.getCells(),
+  inputTemplate,
+  documentTitle
+);
 
 try {
-  fs.writeFileSync(destinationUri.fsPath, fullHtml, "utf8");
+  fs.writeFileSync(destinationUri.fsPath, woven.html, "utf8");
 } catch (error) {
   const message = getErrorMessage(error);
   vscode.window.showErrorMessage(
@@ -2824,10 +2935,9 @@ try {
   return;
 }
 
-if (weaveResult.missingReferences.length > 0) {
-  const uniqueMissing = Array.from(new Set(weaveResult.missingReferences));
+if (woven.missing.length > 0) {
   vscode.window.showWarningMessage(
-    `Program Notebook: wove to ${destinationUri.fsPath}, with missing block reference(s): ${uniqueMissing.join(", ")}.`
+    `Program Notebook: wove to ${destinationUri.fsPath}, with missing block reference(s): ${woven.missing.join(", ")}.`
   );
   return;
 }
@@ -2867,22 +2977,42 @@ return result;
 ```ts function mergeIntoCaller(argument)
 let cell: vscode.NotebookCell | undefined;
 @{find the cell to merge}
-@{get title and notebook of the cell}
-@{find the one reference in ref, refs and callers}
-const mentionsBefore = mentions(notebook, title);
-const caller = ref.cell;
-const callerDocument = caller.document;
-const text = indentMultilineText(cell.document.getText(), ref.indent);
+const plan = planMerge(cell);
+if ("problem" in plan) {
+  vscode.window.showWarningMessage(`Program Notebook: ${plan.problem}`);
+  return;
+}
+const notebook = plan.cell.notebook;
+const callerDocument = plan.caller.document;
 
 @{replace the reference with the code, then delete the block}
-const remainingMentions = mentionsBefore - 1;
-let message = `Program Notebook: merged "${title}" into "${callers[0]}".`;
-if (remainingMentions > 0) {
-  message +=
-    ` ${pluralize(remainingMentions, "other mention")} of ` +
-    `\@{${title}} (prose or an escape) left as they are.`;
+vscode.window.showInformationMessage(`Program Notebook: ${plan.done}`);
+```
+
+what gets merged where, or why it can't be:
+
+```ts function planMerge(cell)
+const title = cell ? getCellTitle(cell) : undefined;
+if (!cell || cell.kind !== CellKind.Code || !title) {
+  return { problem: "put the cursor in a named code block." };
 }
-vscode.window.showInformationMessage(message);
+if (title.startsWith("/")) {
+  return {
+    problem: `"${title}" is written to a file; it cannot be merged into another block.`
+  };
+}
+@{find the one reference in ref, refs and callers}
+const left = mentions(cell.notebook, title) - 1;
+return {
+  cell,
+  title,
+  caller: ref.cell,
+  callerName: callers[0],
+  start: ref.start,
+  end: ref.end,
+  text: indentMultilineText(cell.document.getText(), ref.indent),
+  done: `merged "${title}" into "${callers[0]}".` + otherMentions(left, title)
+};
 ```
 
 ```ts find the cell to merge
@@ -2902,53 +3032,28 @@ if (argument instanceof BlockItem) {
 }
 ```
 
-```ts get title and notebook of the cell
-const title = cell ? getCellTitle(cell) : undefined;
-if (!cell || cell.kind !== vscode.NotebookCellKind.Code || !title) {
-  vscode.window.showWarningMessage(
-    "Program Notebook: put the cursor in a named code block."
-  );
-  return;
-}
-const notebook = cell.notebook;
-if (title.startsWith("/")) {
-  vscode.window.showWarningMessage(
-    `Program Notebook: "${title}" is written to a file; it cannot be merged into another block.`
-  );
-  return;
-}
-```
-
 ```ts find the one reference in ref, refs and callers
-const refs = referenceLines(notebook, title);
+const refs = referenceLines(cell.notebook, title);
 const callers = [
   ...new Set(refs.map((reference) => getCellDisplayName(reference.cell)))
 ];
 if (refs.length === 0) {
-  vscode.window.showWarningMessage(
-    `Program Notebook: no block references "${title}".`
-  );
-  return;
+  return { problem: `no block references "${title}".` };
 }
 if (refs.length > 1) {
   if (callers.length > 1) {
     const callerList = callers.map((callerName) => `"${callerName}"`).join(", ");
-    vscode.window.showWarningMessage(
-      `Program Notebook: "${title}" is referenced ${refs.length} times, by ${callerList}. It must have exactly one.`
-    );
-  } else {
-    vscode.window.showWarningMessage(
-      `Program Notebook: "${callers[0]}" references "${title}" ${refs.length} times. It must be once.`
-    );
+    return {
+      problem: `"${title}" is referenced ${refs.length} times, by ${callerList}. It must have exactly one.`
+    };
   }
-  return;
+  return {
+    problem: `"${callers[0]}" references "${title}" ${refs.length} times. It must be once.`
+  };
 }
 const ref = refs[0];
 if (ref.cell === cell) {
-  vscode.window.showWarningMessage(
-    `Program Notebook: "${title}" references itself.`
-  );
-  return;
+  return { problem: `"${title}" references itself.` };
 }
 ```
 
@@ -2957,10 +3062,10 @@ const mergeEdit = new vscode.WorkspaceEdit();
 mergeEdit.replace(
   callerDocument.uri,
   new vscode.Range(
-    callerDocument.positionAt(ref.start),
-    callerDocument.positionAt(ref.end)
+    callerDocument.positionAt(plan.start),
+    callerDocument.positionAt(plan.end)
   ),
-  text
+  plan.text
 );
 const merged = await vscode.workspace.applyEdit(mergeEdit);
 if (!merged) {
@@ -2972,13 +3077,13 @@ if (!merged) {
 const removeEdit = new vscode.WorkspaceEdit();
 removeEdit.set(notebook.uri, [
   vscode.NotebookEdit.deleteCells(
-    new vscode.NotebookRange(cell.index, cell.index + 1)
+    new vscode.NotebookRange(plan.cell.index, plan.cell.index + 1)
   )
 ]);
 const removed = await vscode.workspace.applyEdit(removeEdit);
 if (!removed) {
   vscode.window.showErrorMessage(
-    `Program Notebook: the code is now in "${callers[0]}", but the block "${title}" was not deleted.`
+    `Program Notebook: the code is now in "${plan.callerName}", but the block "${plan.title}" was not deleted.`
   );
   return;
 }
@@ -3028,6 +3133,13 @@ if (selection.end.character === 0 && lastLine > firstLine) {
 return { firstLine, lastLine };
 ```
 
+```ts function planSplit(text, range)
+const textLines = text.split("\n");
+@{find first and last, the lines of the selection}
+@{cut the lines into indent and body}
+return { first, last, indent, body };
+```
+
 ```ts function splitSelection(resource, includeReference)
 let editor: vscode.TextEditor | undefined;
 if (resource) {
@@ -3063,18 +3175,23 @@ if (selection.isEmpty) {
   vscode.window.showWarningMessage("Program Notebook: select some lines first.");
   return;
 }
-@{find first and last, the lines of the selection}
-@{cut the lines into indent and body}
+const plan = planSplit(
+  document.getText().replaceAll("\r\n", "\n"),
+  getSelectedLineRange(selection)
+);
+if ("problem" in plan) {
+  vscode.window.showWarningMessage(`Program Notebook: ${plan.problem}`);
+  return;
+}
 @{ask for the block name in title}
 @{insert the new block and update the original selection}
 ```
 
 ```ts find first and last, the lines of the selection
-const selectedRange = getSelectedLineRange(selection);
-let first = selectedRange.firstLine;
-let last = selectedRange.lastLine;
+let first = range.firstLine;
+let last = range.lastLine;
 const isBlankLine = (lineNumber: number) =>
-  document.lineAt(lineNumber).text.trim() === "";
+  textLines[lineNumber].trim() === "";
 while (first <= last && isBlankLine(first)) {
   first += 1; // blank edge lines stay where they are
 }
@@ -3082,18 +3199,12 @@ while (last >= first && isBlankLine(last)) {
   last -= 1;
 }
 if (first > last) {
-  vscode.window.showWarningMessage(
-    "Program Notebook: the selection holds only blank lines."
-  );
-  return;
+  return { problem: "the selection holds only blank lines." };
 }
 ```
 
 ```ts cut the lines into indent and body
-const lines: string[] = [];
-for (let lineIndex = first; lineIndex <= last; lineIndex++) {
-  lines.push(document.lineAt(lineIndex).text);
-}
+const lines = textLines.slice(first, last + 1);
 let commonIndent: string | undefined;
 for (const line of lines) {
   if (line.trim() === "") {
@@ -3157,17 +3268,22 @@ const inserted = await insertCodeCell(
   cell.index + 1,
   title,
   document.languageId,
-  body
+  plan.body
 );
 if (!inserted) {
   vscode.window.showErrorMessage("Program Notebook: could not add the new block.");
   return;
 }
 const updateOriginal = new vscode.WorkspaceEdit();
-const replacement = includeReference ? `${indent}\@{${title}}` : "";
+const replacement = includeReference ? `${plan.indent}\@{${title}}` : "";
 updateOriginal.replace(
   document.uri,
-  new vscode.Range(first, 0, last, document.lineAt(last).text.length),
+  new vscode.Range(
+    plan.first,
+    0,
+    plan.last,
+    document.lineAt(plan.last).text.length
+  ),
   replacement
 );
 const updated = await vscode.workspace.applyEdit(updateOriginal);
@@ -3733,7 +3849,9 @@ const fileRootCache = new Map<
 >();
 ```
 
-```ts function findFileRootUncached(cell)
+walking up callers asks for the references of every block on the way, and each time that reads the whole notebook. `callersOf` is there so the bridge can hand over an index it made once instead.
+
+```ts function findFileRootUncached(cell, callersOf)
 const title = getCellTitle(cell);
 if (title?.startsWith("/")) {
   return cell;
@@ -3741,9 +3859,9 @@ if (title?.startsWith("/")) {
 const seen = new Set<number>([cell.index]);
 let frontier = [cell];
 while (frontier.length > 0) {
-  const nextFrontier: vscode.NotebookCell[] = [];
+  const nextFrontier: C[] = [];
   for (const currentCell of frontier) {
-    for (const referencerCell of referencers(currentCell)) {
+    for (const referencerCell of callersOf(currentCell)) {
       if (seen.has(referencerCell.index)) {
         continue;
       }
@@ -4160,17 +4278,17 @@ const tangleCache = new Map<string, TangleResult>();
 ## tangling in memory
 
 ```ts interface TangleResult
-interface TangleResult {
+export interface TangleResult<C> {
   text: string;
-  segments: TangleSegment[];
+  segments: TangleSegment<C>[];
 }
 ```
 
 ```ts interface TangleSegment
-interface TangleSegment {
+export interface TangleSegment<C> {
   tangledStart: number;
   tangledEnd: number;
-  cell: vscode.NotebookCell;
+  cell: C;
   cellOffset: number;
 }
 ```
@@ -4190,7 +4308,7 @@ if (title) {
 
 const content = cell.document.getText();
 let text = "";
-const segments: TangleSegment[] = [];
+const segments: TangleSegment<C>[] = [];
 let lastIndex = 0;
 
 function appendSegment(chunk: string, cellOffset: number): void {
@@ -4369,16 +4487,10 @@ obviously
 ```
 
 ```ts the MCP server
-const MCP_PROTOCOLS = ["2025-06-18", "2025-11-25"];
 const MCP_MAX_BODY = 1024 * 1024;
-
-@{table of MCP tools}
 
 function mcpNotebook(wanted?: string): vscode.NotebookDocument {
   @{function mcpNotebook(wanted)}
-}
-function mcpCheckCode(code: unknown): string {
-  @{function mcpCheckCode(code)}
 }
 function mcpCursor(wanted?: string): string {
   @{function mcpCursor(wanted)}
@@ -4391,6 +4503,46 @@ async function mcpReply(message: any): Promise<object> {
 }
 function startMcpServer(token: string, port: number): http.Server {
   @{function startMcpServer(token, port)}
+}
+```
+
+the tools themselves are in the core. it can't change a notebook, so when a tool wants to, it says what the change is and the editor makes it:
+
+```ts what the MCP tools do
+const MCP_PROTOCOLS = ["2025-06-18", "2025-11-25"];
+
+@{table of MCP tools}
+
+export type McpOutcome<C> =
+  | { reply: string }
+  | { reply: string; insertAt: number; name: string; languageId: string; code: string }
+  | { reply: string; replace: C; code: string };
+
+function mcpCheckCode(code: unknown): string {
+  @{function mcpCheckCode(code)}
+}
+export function mcpPick(openPaths: string[], wanted?: string): number {
+  @{function mcpPick(openPaths, wanted)}
+}
+export function mcpDescribeCursor(
+  cell: Cell,
+  notebook: string,
+  selection: { startLine: number; endLine: number; text: string } | null
+): string {
+  @{function mcpDescribeCursor(cell, notebook, selection)}
+}
+export function mcpRun<C extends Cell>(
+  notebook: Notebook<C>,
+  tool: string,
+  args: any
+): McpOutcome<C> {
+  @{function mcpRun(notebook, tool, args)}
+}
+export function mcpAnswer(message: any): object | undefined {
+  @{function mcpAnswer(message)}
+}
+export function mcpToolResult(id: unknown, text: string, isError: boolean): object {
+  @{function mcpToolResult(id, text, isError)}
 }
 ```
 
@@ -4423,13 +4575,17 @@ const MCP_TOOLS = [
 const openNotebooks = vscode.workspace.notebookDocuments.filter(
   (notebook) => notebook.notebookType === "@{notebook type}"
 );
-const matchingNotebooks = wanted
-  ? openNotebooks.filter((notebook) => notebook.uri.fsPath === wanted)
-  : openNotebooks;
-if (matchingNotebooks.length === 1) {
-  return matchingNotebooks[0];
-}
 const openPaths = openNotebooks.map((notebook) => notebook.uri.fsPath);
+return openNotebooks[mcpPick(openPaths, wanted)];
+```
+
+```ts function mcpPick(openPaths, wanted)
+const matching = wanted
+  ? openPaths.filter((openPath) => openPath === wanted)
+  : openPaths;
+if (matching.length === 1) {
+  return openPaths.indexOf(matching[0]);
+}
 throw new Error(
   `Pass "notebook" as one of the open notebooks: ${JSON.stringify(openPaths)}`
 );
@@ -4450,8 +4606,12 @@ return code;
 @{compute saved file line number of cursor cell}
 @{compute cursor selection in saved file lines}
 
+return mcpDescribeCursor(cell, notebook.uri.fsPath, selection);
+```
+
+```ts function mcpDescribeCursor(cell, notebook, selection)
 return JSON.stringify({
-  notebook: notebook.uri.fsPath,
+  notebook,
   name: getCellTitle(cell),
   language: cell.document.languageId,
   selection,
@@ -4494,16 +4654,15 @@ if (!cell || cell.kind !== vscode.NotebookCellKind.Code) {
 
 ```ts compute saved file line number of cursor cell
 // the file as it would be saved, cut off at an empty copy of this block
-const prefixCells = notebook
-  .getCells(new vscode.NotebookRange(0, cellIndex + 1))
-  .map((notebookCell) => ({
-    kind: notebookCell.kind,
-    value: notebookCell === cell ? "" : notebookCell.document.getText(),
-    languageId: notebookCell.document.languageId,
-    metadata: notebookCell.metadata
-  }));
-const serializedHead = new TextDecoder().decode(
-  new MarkdownNotebookSerializer().serializeNotebook({ cells: prefixCells })
+const serializedHead = serializeCells(
+  notebook
+    .getCells(new vscode.NotebookRange(0, cellIndex + 1))
+    .map((notebookCell) => ({
+      kind: notebookCell.kind,
+      text: notebookCell === cell ? "" : notebookCell.document.getText(),
+      languageId: notebookCell.document.languageId,
+      title: getCellTitle(notebookCell)
+    }))
 );
 const firstLine = serializedHead.split("\n").length - 2;
 ```
@@ -4542,6 +4701,26 @@ if (tool === "get_cursor") {
 }
 
 const notebook = mcpNotebook(args.notebook);
+const outcome = mcpRun(notebook, tool, args);
+let applied = true;
+if ("insertAt" in outcome) {
+  applied = await insertCodeCell(
+    notebook,
+    outcome.insertAt,
+    outcome.name,
+    outcome.languageId,
+    outcome.code
+  );
+} else if ("replace" in outcome) {
+  applied = await replaceDocumentText(outcome.replace.document, outcome.code);
+}
+if (!applied) {
+  throw new Error("VS Code rejected the edit");
+}
+return outcome.reply;
+```
+
+```ts function mcpRun(notebook, tool, args)
 if (tool === "list_blocks") {
   @{list the blocks for MCP}
 }
@@ -4562,7 +4741,7 @@ if (!cell) {
 }
 
 if (tool === "read_block") {
-  return cell.document.getText();
+  return { reply: cell.document.getText() };
 }
 
 if (tool === "edit_block") {
@@ -4586,7 +4765,7 @@ const blockSummaries = getNamedCodeCells(notebook).map((entry) => ({
   name: entry.title,
   language: entry.cell.document.languageId
 }));
-return JSON.stringify(blockSummaries);
+return { reply: JSON.stringify(blockSummaries) };
 ```
 
 ```ts define list_blocks
@@ -4608,7 +4787,7 @@ if (nameError) {
 if (typeof args.language !== "string" || !/^[\w+#.-]+$/.test(args.language)) {
   throw new Error(`"language" must be a language id such as "c"`);
 }
-let insertIndex = notebook.cellCount;
+let insertIndex = notebook.getCells().length;
 if (args.after !== undefined) {
   const precedingCell = findNamedCell(notebook, args.after);
   if (!precedingCell) {
@@ -4616,17 +4795,13 @@ if (args.after !== undefined) {
   }
   insertIndex = precedingCell.index + 1;
 }
-const inserted = await insertCodeCell(
-  notebook,
-  insertIndex,
+return {
+  reply: `Created "${name}"`,
+  insertAt: insertIndex,
   name,
-  args.language,
-  mcpCheckCode(args.code)
-);
-if (!inserted) {
-  throw new Error("VS Code rejected the edit");
-}
-return `Created "${name}"`;
+  languageId: args.language,
+  code: mcpCheckCode(args.code)
+};
 ```
 
 ```ts define create_block
@@ -4639,14 +4814,11 @@ mcpTool(
 ```
 
 ```ts edit a block for MCP
-const edited = await replaceDocumentText(
-  cell.document,
-  mcpCheckCode(args.code)
-);
-if (!edited) {
-  throw new Error("VS Code rejected the edit");
-}
-return `Edited "${name}"`;
+return {
+  reply: `Edited "${name}"`,
+  replace: cell,
+  code: mcpCheckCode(args.code)
+};
 ```
 
 ```ts define edit_block
@@ -4659,6 +4831,22 @@ mcpTool(
 ```
 
 ```ts function mcpReply(message)
+const answer = mcpAnswer(message);
+if (answer) {
+  return answer;
+}
+const { id, params } = message;
+try {
+  const text = await mcpCall(params?.name, params?.arguments ?? {});
+  return mcpToolResult(id, text, false);
+} catch (error) {
+  return mcpToolResult(id, getErrorMessage(error), true);
+}
+```
+
+everything but `tools/call` has the same answer no matter what's open:
+
+```ts function mcpAnswer(message)
 const { id, method, params } = message;
 const buildSuccessResponse = (result: object) => ({
   jsonrpc: "2.0",
@@ -4682,22 +4870,21 @@ if (method === "tools/list") {
   return buildSuccessResponse({ tools: MCP_TOOLS });
 }
 if (method === "tools/call") {
-  try {
-    const text = await mcpCall(params?.name, params?.arguments ?? {});
-    return buildSuccessResponse({ content: [{ type: "text", text }] });
-  } catch (error) {
-    const text = getErrorMessage(error);
-    return buildSuccessResponse({
-      content: [{ type: "text", text }],
-      isError: true
-    });
-  }
+  return undefined; // this one needs the editor
 }
 return {
   jsonrpc: "2.0",
   id,
   error: { code: -32601, message: "Method not found" }
 };
+```
+
+```ts function mcpToolResult(id, text, isError)
+const result: any = { content: [{ type: "text", text }] };
+if (isError) {
+  result.isError = true;
+}
+return { jsonrpc: "2.0", id, result };
 ```
 
 ```ts function startMcpServer(token, port)
@@ -4855,6 +5042,623 @@ vscode.window.showInformationMessage(
 },
 ```
 
+## the bridge
+
+VS Code hands out cells. an editor that works on the `.md` itself only has its text, so this turns text into something the core accepts, and turns the core's plans back into edits on that text.
+
+everything goes in and out as strings and numbers, because the other side is usually a different language. `openSource` gives back a handle, and every other function takes it. a handle never changes: new text, new handle. that's what makes it okay to remember things in it.
+
+```ts the bridge
+// tangled from docs/slopunslop.md
+import * as core from "./core";
+
+@{class SourceNotebook}
+@{interface TextEdit}
+
+export function openSource(source: string): SourceNotebook {
+  return new SourceNotebook(source);
+}
+export function describe(notebook: SourceNotebook): string {
+  @{function describe(notebook)}
+}
+export function completeName(
+  notebook: SourceNotebook,
+  linePrefix: string
+): string | null {
+  const completion = core.completeBlockName(notebook, linePrefix);
+  return completion ? JSON.stringify(completion) : null;
+}
+@{showing a block inside its program}
+@{plans as text edits}
+export function tangleFiles(notebook: SourceNotebook): string {
+  @{function tangleFiles(notebook)}
+}
+export function weave(
+  notebook: SourceNotebook,
+  template: string,
+  title: string
+): string {
+  return JSON.stringify(
+    core.weaveNotebookCells(notebook.cells, template, title)
+  );
+}
+@{the MCP tools over text}
+```
+
+```ts class SourceNotebook
+interface SourceCell {
+  readonly notebook: SourceNotebook;
+  readonly index: number;
+  readonly kind: number;
+  readonly at: core.ParsedCell;
+  readonly document: { readonly languageId: string; getText(): string };
+  readonly metadata: { readonly title?: string };
+}
+class SourceNotebook implements core.Notebook<SourceCell> {
+  readonly cells: SourceCell[];
+  private callerIndex?: Map<string, SourceCell[]>;
+  private tangles = new Map<SourceCell, core.TangleResult<SourceCell>>();
+  private sizes = new Map<SourceCell, number>();
+
+  constructor(readonly source: string) {
+    this.cells = core.parseCells(source).map((at, index) => ({
+      notebook: this,
+      index,
+      kind: at.kind,
+      at,
+      document: { languageId: at.languageId, getText: () => at.text },
+      metadata: { title: at.title }
+    }));
+  }
+
+  getCells(): readonly SourceCell[] {
+    return this.cells;
+  }
+
+  callersOf(cell: SourceCell): SourceCell[] {
+    @{function SourceNotebook.callersOf(cell)}
+  }
+
+  tangle(cell: SourceCell): core.TangleResult<SourceCell> {
+    let result = this.tangles.get(cell);
+    if (!result) {
+      result = core.tangleBlock(cell, new Set());
+      this.tangles.set(cell, result);
+    }
+    return result;
+  }
+
+  tangledSize(cell: SourceCell): number {
+    @{function SourceNotebook.tangledSize(cell)}
+  }
+}
+```
+
+one pass over the whole notebook instead of one pass per block:
+
+```ts function SourceNotebook.callersOf(cell)
+if (!this.callerIndex) {
+  this.callerIndex = new Map();
+  for (const caller of this.cells) {
+    if (caller.kind !== core.CellKind.Code) {
+      continue;
+    }
+    for (const reference of core.findBlockReferences(caller.at.text)) {
+      if (reference.escaped) {
+        continue;
+      }
+      const callers = this.callerIndex.get(reference.name) ?? [];
+      if (!callers.includes(caller)) {
+        callers.push(caller);
+      }
+      this.callerIndex.set(reference.name, callers);
+    }
+  }
+}
+const callers = this.callerIndex.get(cell.at.title ?? "") ?? [];
+return callers.filter((caller) => caller !== cell);
+```
+
+ten blocks that each use the next one ten times is a small file that tangles to gigabytes. JetBrains tangles as soon as a file is opened, so it has to be able to ask how big it would get first. this counts without building anything (indentation isn't counted, close enough):
+
+```ts function SourceNotebook.tangledSize(cell)
+const known = this.sizes.get(cell);
+if (known !== undefined) {
+  return known;
+}
+this.sizes.set(cell, 0); // a cycle tangles to nothing
+let size = cell.at.text.length;
+for (const reference of core.findBlockReferences(cell.at.text)) {
+  const used = reference.escaped
+    ? undefined
+    : core.findNamedCell(this, reference.name);
+  if (used) {
+    size += this.tangledSize(used);
+  }
+}
+this.sizes.set(cell, size);
+return size;
+```
+
+### what's in the file
+
+everything a UI wants to draw, in one go, so it doesn't have to come back here for every line it paints:
+
+```ts function describe(notebook)
+const cells = notebook.cells.map((cell) => {
+  const isCode = cell.kind === core.CellKind.Code;
+  return {
+    code: isCode,
+    title: cell.at.title,
+    label: core.getCellDisplayName(cell),
+    languageId: cell.at.languageId,
+    start: cell.at.start,
+    end: cell.at.end,
+    textStart: cell.at.textStart,
+    textEnd: cell.at.textEnd,
+    usedIn: isCode && cell.at.title
+      ? notebook.callersOf(cell).map((caller) => caller.index)
+      : [],
+    references: isCode ? @{references of cell, in file offsets} : []
+  };
+});
+return JSON.stringify(cells);
+```
+
+```ts references of cell, in file offsets
+core
+  .findBlockReferences(cell.at.text)
+  .filter((reference) => !reference.escaped)
+  .map((reference) => ({
+    name: reference.name,
+    start: cell.at.textStart + reference.index,
+    end: cell.at.textStart + reference.index + reference.length,
+    target: core.findNamedCell(notebook, reference.name)?.index ?? -1
+  }))
+```
+
+### a block inside its program
+
+JetBrains can treat a piece of a file as another language, and it can be told what text goes around and in between the pieces. so a fence gets shown to it as the whole tangled file, with only this block's characters being real. that's what makes `foo` in one block find `int foo` in another.
+
+if a block is used more than once, the first use is the one that counts.
+
+the catch is that every block then drags a whole copy of the program with it. `budget` is how many characters all the copies together may take. over that, blocks only get what they reference themselves, and `focused` (where the cursor is) is the only one that gets everything.
+
+```ts showing a block inside its program
+const MAX_CONTEXT = 2_000_000;
+
+function contextFor(
+  notebook: SourceNotebook,
+  cell: SourceCell,
+  budget: number,
+  focused: boolean
+): core.TangleResult<SourceCell> | undefined {
+  @{function contextFor(notebook, cell, budget, focused)}
+}
+export function contextOf(
+  notebook: SourceNotebook,
+  index: number,
+  budget: number,
+  focused: boolean
+): string | null {
+  @{function contextOf(notebook, index, budget, focused)}
+}
+export function locate(
+  notebook: SourceNotebook,
+  index: number,
+  budget: number,
+  focused: boolean,
+  tangledOffset: number
+): number {
+  @{function locate(notebook, index, budget, focused, tangledOffset)}
+}
+```
+
+```ts function contextFor(notebook, cell, budget, focused)
+const root = core.findFileRootUncached(cell, (block) =>
+  notebook.callersOf(block)
+);
+if (root) {
+  const size = notebook.tangledSize(root);
+  const copies = notebook.cells.length;
+  if (size <= MAX_CONTEXT && (focused || size * copies <= budget)) {
+    const whole = notebook.tangle(root);
+    // a block that only a cycle leads to is not really in there
+    if (whole.segments.some((segment) => segment.cell === cell)) {
+      return whole;
+    }
+  }
+}
+if (notebook.tangledSize(cell) > MAX_CONTEXT) {
+  return undefined;
+}
+return notebook.tangle(cell);
+```
+
+a segment is a run of characters that came from one place, so the segments of this block are the real pieces and whatever is between them is filler. touching pieces are glued back together, tangle cuts at every line when there's an indent.
+
+```ts function contextOf(notebook, index, budget, focused)
+const cell = notebook.cells[index];
+const context = contextFor(notebook, cell, budget, focused);
+if (!context) {
+  return null;
+}
+const pieces: Array<{ prefix: string; start: number; end: number }> = [];
+let tangledEnd = 0;
+let cellEnd = 0;
+for (const segment of context.segments) {
+  if (segment.cell !== cell) {
+    continue;
+  }
+  if (segment.cellOffset < cellEnd) {
+    break; // it starts over: this is the second use
+  }
+  const length = segment.tangledEnd - segment.tangledStart;
+  const start = cell.at.textStart + segment.cellOffset;
+  const previous = pieces[pieces.length - 1];
+  if (
+    previous &&
+    segment.tangledStart === tangledEnd &&
+    previous.end === start
+  ) {
+    previous.end += length;
+  } else {
+    pieces.push({
+      prefix: context.text.slice(tangledEnd, segment.tangledStart),
+      start,
+      end: start + length
+    });
+  }
+  tangledEnd = segment.tangledEnd;
+  cellEnd = segment.cellOffset + length;
+}
+if (pieces.length === 0) {
+  return null;
+}
+// only a context that starts at a file is a complete program. without that,
+// "return outside a function" is not something worth complaining about
+const whole = context.segments[0].cell.at.title?.startsWith("/") ?? false;
+return JSON.stringify({ pieces, suffix: context.text.slice(tangledEnd), whole });
+```
+
+and the way back, for when go to definition lands in the filler:
+
+```ts function locate(notebook, index, budget, focused, tangledOffset)
+const context = contextFor(notebook, notebook.cells[index], budget, focused);
+const found =
+  context && core.mapTangledOffsetToCell(context.segments, tangledOffset);
+return found ? found.cell.at.textStart + found.offset : -1;
+```
+
+### plans as text edits
+
+```ts interface TextEdit
+interface TextEdit {
+  start: number;
+  end: number;
+  text: string;
+}
+```
+
+all of these answer with either `problem`, or `edits` in file order. none of them overlap.
+
+```ts plans as text edits
+function answer(result: object): string {
+  return JSON.stringify(result);
+}
+function inOrder(edits: TextEdit[]): TextEdit[] {
+  return edits.sort((first, second) => first.start - second.start);
+}
+function replaceCode(cell: SourceCell, code: string): TextEdit {
+  @{function replaceCode(cell, code)}
+}
+function insertFence(
+  notebook: SourceNotebook,
+  insertAt: number,
+  name: string,
+  languageId: string,
+  code: string
+): TextEdit {
+  @{function insertFence(notebook, insertAt, name, languageId, code)}
+}
+export function checkName(
+  notebook: SourceNotebook,
+  name: string,
+  index: number,
+  emptyMessage: string
+): string | null {
+  @{function checkName(notebook, name, index, emptyMessage)}
+}
+export function createBlock(
+  notebook: SourceNotebook,
+  after: number,
+  name: string
+): string {
+  @{function createBlock(notebook, after, name)}
+}
+export function rename(
+  notebook: SourceNotebook,
+  index: number,
+  newName: string
+): string {
+  @{function rename(notebook, index, newName)}
+}
+export function merge(notebook: SourceNotebook, index: number): string {
+  @{function merge(notebook, index)}
+}
+export function split(
+  notebook: SourceNotebook,
+  index: number,
+  from: number,
+  to: number,
+  name: string,
+  includeReference: boolean
+): string {
+  @{function split(notebook, index, from, to, name, includeReference)}
+}
+```
+
+an empty fence has no line of its own to put code on:
+
+```ts function replaceCode(cell, code)
+const at = cell.at;
+const hasLine = at.textEnd < at.end - "```".length;
+return {
+  start: at.textStart,
+  end: at.textEnd,
+  text: hasLine || code === "" ? code : code + "\n"
+};
+```
+
+```ts function insertFence(notebook, insertAt, name, languageId, code)
+const fence = core
+  .serializeCells([
+    { kind: core.CellKind.Code, text: code, languageId, title: name }
+  ])
+  .trimEnd();
+const previous = notebook.cells[insertAt - 1];
+if (!previous) {
+  return { start: 0, end: 0, text: fence + "\n" + (notebook.source ? "\n" : "") };
+}
+const atEnd = previous.at.end === notebook.source.length;
+return {
+  start: previous.at.end,
+  end: previous.at.end,
+  text: "\n\n" + fence + (atEnd ? "\n" : "")
+};
+```
+
+```ts function checkName(notebook, name, index, emptyMessage)
+const cell = notebook.cells[index];
+const problem = core.validateNewBlockName(notebook, name, {
+  currentTitle: cell ? (cell.at.title ?? "") : undefined,
+  currentCell: cell,
+  emptyMessage: (cell && core.planRename(cell).emptyMessage) || emptyMessage
+});
+return problem ?? null;
+```
+
+```ts function createBlock(notebook, after, name)
+const problem = core.validateNewBlockName(notebook, name, {
+  emptyMessage: "The name is empty"
+});
+if (problem) {
+  return answer({ problem });
+}
+const languageId = notebook.cells[after].at.languageId;
+return answer({
+  edits: [insertFence(notebook, after + 1, name, languageId, "")]
+});
+```
+
+```ts function rename(notebook, index, newName)
+const cell = notebook.cells[index];
+const title = newName.trim();
+const problem = checkName(notebook, title, index, "");
+if (problem) {
+  return answer({ problem });
+}
+const plan = core.planRename(cell);
+const headerEnd = cell.at.textStart - 1;
+const edits = plan.references.map((reference) => {
+  const start = reference.cell.at.textStart + reference.start + 2; // after the "@{"
+  return { start, end: start + plan.currentTitle.length, text: title };
+});
+edits.push({
+  start: cell.at.infoEnd,
+  end: headerEnd,
+  text: title ? " " + title : ""
+});
+return answer({
+  edits: inOrder(edits),
+  done: plan.references.length > 0 ? plan.done : ""
+});
+```
+
+the block's blank line goes away along with the block:
+
+```ts function merge(notebook, index)
+const plan = core.planMerge(notebook.cells[index]);
+if ("problem" in plan) {
+  return answer(plan);
+}
+const callerStart = plan.caller.at.textStart;
+let { start, end } = plan.cell.at;
+const { source } = notebook;
+if (source.slice(end).trim() === "") {
+  while (start > 0 && source[start - 1] === "\n") {
+    start -= 1;
+  }
+} else {
+  for (let count = 0; count < 2 && source[end] === "\n"; count++) {
+    end += 1;
+  }
+}
+return answer({
+  edits: inOrder([
+    {
+      start: callerStart + plan.start,
+      end: callerStart + plan.end,
+      text: plan.text
+    },
+    { start, end, text: "" }
+  ]),
+  done: plan.done
+});
+```
+
+`from` and `to` are the selection, in file offsets. with an empty `name` it only says whether the selection can be split at all, so the editor can complain before it asks for a name.
+
+```ts function split(notebook, index, from, to, name, includeReference)
+const cell = notebook.cells[index];
+if (!cell || cell.kind !== core.CellKind.Code) {
+  return answer({ problem: "put the selection in a code block." });
+}
+const { text, textStart, textEnd } = cell.at;
+if (from < textStart || to > textEnd + 1) {
+  return answer({ problem: "the selection goes past the end of the block." });
+}
+if (from >= to) {
+  return answer({ problem: "select some lines first." });
+}
+const positionAt = (offset: number) => {
+  const before = text.slice(0, offset - textStart).split("\n");
+  return { line: before.length - 1, character: before[before.length - 1].length };
+};
+const plan = core.planSplit(
+  text,
+  core.getSelectedLineRange({ start: positionAt(from), end: positionAt(to) })
+);
+if ("problem" in plan) {
+  return answer(plan);
+}
+if (name === "") {
+  return answer({ edits: [] });
+}
+const title = name.trim();
+const problem = checkName(notebook, title, -1, "The name is empty");
+if (problem) {
+  return answer({ problem });
+}
+@{offsets of the split lines in start and end}
+return answer({
+  edits: [
+    { start, end, text: includeReference ? `${plan.indent}\@{${title}}` : "" },
+    insertFence(notebook, index + 1, title, cell.at.languageId, plan.body)
+  ]
+});
+```
+
+```ts offsets of the split lines in start and end
+const lines = text.split("\n");
+const lengthOf = (count: number) =>
+  lines.slice(0, count).reduce((sum, line) => sum + line.length + 1, 0);
+const start = textStart + lengthOf(plan.first);
+const end = textStart + lengthOf(plan.last + 1) - 1;
+```
+
+### tangle
+
+```ts function tangleFiles(notebook)
+return JSON.stringify(
+  core.getFileRootCells(notebook).map(({ cell, title }) => ({
+    title,
+    text: notebook.tangle(cell).text
+  }))
+);
+```
+
+### MCP
+
+same tools, but an edit comes back as text edits. errors are thrown on this side of the fence and shouldn't have to survive the trip, so they're turned into `error`.
+
+```ts the MCP tools over text
+function attempt(run: () => object): string {
+  try {
+    return JSON.stringify(run());
+  } catch (error) {
+    return JSON.stringify({ error: core.getErrorMessage(error) });
+  }
+}
+export function mcpAnswer(message: string): string | null {
+  const response = core.mcpAnswer(JSON.parse(message));
+  return response ? JSON.stringify(response) : null;
+}
+export function mcpToolResult(id: string, text: string, isError: boolean): string {
+  return JSON.stringify(core.mcpToolResult(JSON.parse(id), text, isError));
+}
+export function mcpPick(openPaths: string, wanted: string | null): string {
+  return attempt(() => ({
+    index: core.mcpPick(JSON.parse(openPaths), wanted ?? undefined)
+  }));
+}
+export function mcpCursor(
+  notebook: SourceNotebook,
+  path: string,
+  from: number,
+  to: number
+): string {
+  @{function mcpCursor(notebook, path, from, to)}
+}
+export function mcpRun(
+  notebook: SourceNotebook,
+  tool: string,
+  args: string
+): string {
+  @{function mcpRun(notebook, tool, args) over text}
+}
+```
+
+line numbers are easy here, the file is right there:
+
+```ts function mcpCursor(notebook, path, from, to)
+return attempt(() => {
+  const cell = notebook.cells.find(
+    (candidate) => candidate.at.start <= from && from <= candidate.at.end
+  );
+  if (!cell || cell.kind !== core.CellKind.Code) {
+    throw new Error("The cursor is not in a code block");
+  }
+  const { source } = notebook;
+  const positionAt = (offset: number) => {
+    const before = source.slice(0, offset).split("\n");
+    return { line: before.length - 1, character: before[before.length - 1].length };
+  };
+  const range = core.getSelectedLineRange({
+    start: positionAt(from),
+    end: positionAt(to)
+  });
+  return {
+    reply: core.mcpDescribeCursor(cell, path, {
+      startLine: range.firstLine + 1,
+      endLine: range.lastLine + 1,
+      text: source.slice(from, to)
+    })
+  };
+});
+```
+
+```ts function mcpRun(notebook, tool, args) over text
+return attempt(() => {
+  const outcome = core.mcpRun(notebook, tool, JSON.parse(args));
+  if ("insertAt" in outcome) {
+    const { insertAt, name, languageId, code } = outcome;
+    return {
+      reply: outcome.reply,
+      edits: [insertFence(notebook, insertAt, name, languageId, code)]
+    };
+  }
+  if ("replace" in outcome) {
+    return {
+      reply: outcome.reply,
+      edits: [replaceCode(outcome.replace, outcome.code)]
+    };
+  }
+  return { reply: outcome.reply, edits: [] };
+});
+```
+
 ## The manifest
 
 ```json contribute the activity bar container and the Code Blocks view
@@ -5006,6 +5810,247 @@ vscode.window.showInformationMessage(
 
 ## files
 
+```ts import what extension.ts needs from the core
+import type * as core from "./core";
+import {
+  completeBlockName,
+  findBlockReferences,
+  findFileRootUncached,
+  findNamedCell,
+  getCellDisplayName,
+  getCellTitle,
+  getErrorMessage,
+  getFileRootCells,
+  getNamedCodeCells,
+  getSelectedLineRange,
+  mapCellOffsetToTangled,
+  mapTangledOffsetToCell,
+  mcpAnswer,
+  mcpDescribeCursor,
+  mcpPick,
+  mcpRun,
+  mcpToolResult,
+  parseCells,
+  planMerge,
+  planRename,
+  planSplit,
+  pluralize,
+  referenceLines,
+  referencers,
+  serializeCells,
+  tangleBlock,
+  validateNewBlockName,
+  weaveNotebookCells
+} from "./core";
+
+type TangleSegment = core.TangleSegment<vscode.NotebookCell>;
+type TangleResult = core.TangleResult<vscode.NotebookCell>;
+```
+
+```ts /src/core.ts
+// tangled from docs/slopunslop.md. imports nothing on purpose: every editor runs this file
+@{interface Cell}
+@{interface ParsedCell}
+@{type CellMetadata}
+export function getCellTitle(
+  cell: { readonly metadata?: { readonly [key: string]: any } }
+): string | undefined {
+  @{function getCellTitle(cell)}
+}
+export function getCellDisplayName(cell: Cell): string {
+  @{function getCellDisplayName(cell)}
+}
+export function formatFenceLanguage(languageId: string): string {
+  @{function formatFenceLanguage(languageId)}
+}
+export function pushMarkupCellIfNotEmpty(
+  cells: ParsedCell[],
+  source: string,
+  from: number,
+  to: number
+): void {
+  @{function pushMarkupCellIfNotEmpty(cells, source, from, to)}
+}
+export function parseCells(source: string): ParsedCell[] {
+  @{function parseCells(source)}
+}
+export function serializeCells(cells: CellSource[]): string {
+  @{function serializeCells(cells)}
+}
+@{patterns for references and escapes}
+@{interface BlockReferenceMatch}
+export function findBlockReferences(text: string): BlockReferenceMatch[] {
+  @{function findBlockReferences(text)}
+}
+export function getNamedCodeCells<C extends Cell>(
+  notebook: Notebook<C>
+): Array<{ cell: C; title: string }> {
+  @{function getNamedCodeCells(notebook)}
+}
+export function findNamedCell<C extends Cell>(
+  notebook: Notebook<C>,
+  name: string
+): C | undefined {
+  @{function findNamedCell(notebook, name)}
+}
+export function getFileRootCells<C extends Cell>(
+  notebook: Notebook<C>
+): Array<{ cell: C; title: string }> {
+  @{function getFileRootCells(notebook)}
+}
+export function getLineIndentAt(text: string, offset: number): string {
+  @{function getLineIndentAt(text, offset)}
+}
+export function referenceLines<C extends Cell>(
+  notebook: Notebook<C>,
+  name: string
+): Array<{ cell: C; start: number; end: number; indent: string }> {
+  @{function referenceLines(notebook, name)}
+}
+export function referencers<C extends Cell>(cell: C): C[] {
+  @{function referencers(cell)}
+}
+export function mentions(notebook: Notebook<Cell>, name: string): number {
+  @{function mentions(notebook, name)}
+}
+export function findFileRootUncached<C extends Cell>(
+  cell: C,
+  callersOf: (cell: C) => C[] = referencers
+): C | undefined {
+  @{function findFileRootUncached(cell, callersOf)}
+}
+@{interface TangleSegment}
+@{interface TangleResult}
+export function indentMultilineText(content: string, indent: string): string {
+  @{function indentMultilineText(content, indent)}
+}
+export function tangleBlock<C extends Cell>(
+  cell: C,
+  ancestors: Set<string>
+): TangleResult<C> {
+  @{function tangleBlock(cell, ancestors)}
+}
+export function mapTangledOffsetToCell<C>(
+  segments: TangleSegment<C>[],
+  offset: number
+): { cell: C; offset: number } | undefined {
+  @{function mapTangledOffsetToCell(segments, offset)}
+}
+export function mapCellOffsetToTangled<C>(
+  segments: TangleSegment<C>[],
+  cell: C,
+  offset: number
+): number | undefined {
+  @{function mapCellOffsetToTangled(segments, cell, offset)}
+}
+@{constant BLOCK_REF_TRIGGER}
+export function completeBlockName(
+  notebook: Notebook<Cell>,
+  linePrefix: string
+): { typed: string; names: string[] } | undefined {
+  @{function completeBlockName(notebook, linePrefix)}
+}
+export function getErrorMessage(error: unknown): string {
+  @{function getErrorMessage(error)}
+}
+export function pluralize(count: number, singular: string): string {
+  @{function pluralize(count, singular)}
+}
+export function validateNewBlockName<C extends Cell>(
+  notebook: Notebook<C>,
+  rawName: string,
+  options?: {
+    currentTitle?: string;
+    currentCell?: C;
+    emptyMessage?: string;
+    rejectParentPath?: boolean;
+  }
+): string | undefined {
+  @{function validateNewBlockName(notebook, rawName, options)}
+}
+function otherMentions(count: number, title: string): string {
+  @{function otherMentions(count, title)}
+}
+export function planRename<C extends Cell>(cell: C) {
+  @{function planRename(cell)}
+}
+export function planMerge<C extends Cell>(cell: C | undefined) {
+  @{function planMerge(cell)}
+}
+export function getSelectedLineRange(selection: {
+  start: { line: number };
+  end: { line: number; character: number };
+}): { firstLine: number; lastLine: number } {
+  @{function getSelectedLineRange(selection)}
+}
+export function planSplit(
+  text: string,
+  range: { firstLine: number; lastLine: number }
+) {
+  @{function planSplit(text, range)}
+}
+@{constant DEFAULT_WEAVE_TEMPLATE}
+@{interface WeaveBlock}
+export function escapeHtml(text: string): string {
+  @{function escapeHtml(text)}
+}
+export function toHtmlId(name: string): string {
+  @{function toHtmlId(name)}
+}
+export function slugifyHeading(
+  text: string,
+  usedHeadingIds: Map<string, number>
+): string {
+  @{function slugifyHeading(text, usedHeadingIds)}
+}
+export function renderInlineMarkdown(rawText: string): string {
+  @{function renderInlineMarkdown(rawText)}
+}
+export function splitTableRow(rowLine: string): string[] {
+  @{function splitTableRow(rowLine)}
+}
+export function renderProseToHtml(
+  markdown: string,
+  usedHeadingIds: Map<string, number>
+): string {
+  @{function renderProseToHtml(markdown, usedHeadingIds)}
+}
+export function renderCodeContent(rawContent: string): string {
+  @{function renderCodeContent(rawContent)}
+}
+export function weaveBlocks(blocks: WeaveBlock[]): {
+  html: string;
+  missingReferences: string[];
+} {
+  @{function weaveBlocks(blocks)}
+}
+export function buildToc(weavedHtml: string): string {
+  @{function buildToc(weavedHtml)}
+}
+export function buildBlockIndex(weavedHtml: string): string {
+  @{function buildBlockIndex(weavedHtml)}
+}
+export function applyHtmlTemplate(
+  weavedHtml: string,
+  inputTemplate: string,
+  title: string
+): string {
+  @{function applyHtmlTemplate(weavedHtml, inputTemplate, title)}
+}
+export function weaveNotebookCells(
+  cells: readonly Cell[],
+  template: string,
+  title: string
+): { html: string; missing: string[] } {
+  @{function weaveNotebookCells(cells, template, title)}
+}
+@{what the MCP tools do}
+```
+
+```ts /src/bridge.ts
+@{the bridge}
+```
+
 ```ts /src/extension.ts
 import * as vscode from "vscode";
 import * as fs from "fs";
@@ -5013,65 +6058,15 @@ import * as os from "os";
 import * as path from "path";
 import * as http from "http";
 import * as crypto from "crypto";
+@{import what extension.ts needs from the core}
 
-@{type CellMetadata}
-function getCellTitle(
-  cell: vscode.NotebookCell | vscode.NotebookCellData
-): string | undefined {
-  @{function getCellTitle(cell)}
-}
-function getCellDisplayName(cell: vscode.NotebookCell): string {
-  @{function getCellDisplayName(cell)}
-}
-function formatFenceLanguage(languageId: string): string {
-  @{function formatFenceLanguage(languageId)}
-}
-function pushMarkupCellIfNotEmpty(
-  cells: vscode.NotebookCellData[],
-  text: string
-): void {
-  @{function pushMarkupCellIfNotEmpty(cells, text)}
-}
 @{class MarkdownNotebookSerializer}
-@{patterns for references and escapes}
-@{interface BlockReferenceMatch}
-function findBlockReferences(text: string): BlockReferenceMatch[] {
-  @{function findBlockReferences(text)}
-}
 @{class BlockRefLinkProvider}
-@{interface TangleSegment}
-@{interface TangleResult}
-function findNamedCell(
-  notebook: vscode.NotebookDocument,
-  name: string
-): vscode.NotebookCell | undefined {
-  @{function findNamedCell(notebook, name)}
-}
-function referencers(cell: vscode.NotebookCell): vscode.NotebookCell[] {
-  @{function referencers(cell)}
-}
 @{constant fileRootCache}
 function findFileRoot(
   cell: vscode.NotebookCell
 ): vscode.NotebookCell | undefined {
   @{function findFileRoot(cell)}
-}
-function findFileRootUncached(
-  cell: vscode.NotebookCell
-): vscode.NotebookCell | undefined {
-  @{function findFileRootUncached(cell)}
-}
-function tangleBlock(
-  cell: vscode.NotebookCell,
-  ancestors: Set<string>
-): TangleResult {
-  @{function tangleBlock(cell, ancestors)}
-}
-function mapTangledOffsetToCell(
-  segments: TangleSegment[],
-  offset: number
-): { cell: vscode.NotebookCell; offset: number } | undefined {
-  @{function mapTangledOffsetToCell(segments, offset)}
 }
 function rangeToCell(
   segments: TangleSegment[],
@@ -5079,13 +6074,6 @@ function rangeToCell(
   range: vscode.Range
 ): vscode.Location | undefined {
   @{function rangeToCell(segments, document, range)}
-}
-function mapCellOffsetToTangled(
-  segments: TangleSegment[],
-  cell: vscode.NotebookCell,
-  offset: number
-): number | undefined {
-  @{function mapCellOffsetToTangled(segments, cell, offset)}
 }
 @{constants for the tangled documents}
 @{table of file extensions by language}
@@ -5185,7 +6173,6 @@ async function locationInCell(
 }
 @{class TangledCompletionProvider}
 @{class TangledSignatureHelpProvider}
-@{constant BLOCK_REF_TRIGGER}
 @{class BlockRefCompletionProvider}
 @{constant diagnosticsByFile}
 async function syncFileDiagnostics(
@@ -5231,47 +6218,14 @@ function selectedCell(
 ): vscode.NotebookCell | undefined {
   @{function selectedCell(editor)}
 }
-function getLineIndentAt(text: string, offset: number): string {
-  @{function getLineIndentAt(text, offset)}
-}
-function referenceLines(
-  notebook: vscode.NotebookDocument,
-  name: string
-): Array<{
-  cell: vscode.NotebookCell;
-  start: number;
-  end: number;
-  indent: string;
-}> {
-  @{function referenceLines(notebook, name)}
-}
 function referenceRanges(
   notebook: vscode.NotebookDocument,
   name: string
 ): Array<{ cell: vscode.NotebookCell; range: vscode.Range }> {
   @{function referenceRanges(notebook, name)}
 }
-function mentions(notebook: vscode.NotebookDocument, name: string): number {
-  @{function mentions(notebook, name)}
-}
-function getNamedCodeCells(
-  notebook: vscode.NotebookDocument
-): Array<{ cell: vscode.NotebookCell; title: string }> {
-  @{function getNamedCodeCells(notebook)}
-}
-function getFileRootCells(
-  notebook: vscode.NotebookDocument
-): Array<{ cell: vscode.NotebookCell; title: string }> {
-  @{function getFileRootCells(notebook)}
-}
 function requireActiveNotebook(): vscode.NotebookDocument | undefined {
   @{function requireActiveNotebook()}
-}
-function getErrorMessage(error: unknown): string {
-  @{function getErrorMessage(error)}
-}
-function pluralize(count: number, singular: string): string {
-  @{function pluralize(count, singular)}
 }
 function insertCodeCell(
   notebook: vscode.NotebookDocument,
@@ -5288,18 +6242,6 @@ function replaceDocumentText(
 ): Thenable<boolean> {
   @{function replaceDocumentText(document, newText)}
 }
-function validateNewBlockName(
-  notebook: vscode.NotebookDocument,
-  rawName: string,
-  options?: {
-    currentTitle?: string;
-    currentCell?: vscode.NotebookCell;
-    emptyMessage?: string;
-    rejectParentPath?: boolean;
-  }
-): string | undefined {
-  @{function validateNewBlockName(notebook, rawName, options)}
-}
 async function editCellTitle(cell: vscode.NotebookCell) {
   @{function editCellTitle(cell)}
 }
@@ -5308,54 +6250,6 @@ async function goToBlock() {
 }
 async function tangleNotebook() {
   @{function tangleNotebook()}
-}
-@{constant DEFAULT_WEAVE_TEMPLATE}
-@{interface WeaveBlock}
-function escapeHtml(text: string): string {
-  @{function escapeHtml(text)}
-}
-function toHtmlId(name: string): string {
-  @{function toHtmlId(name)}
-}
-function slugifyHeading(
-  text: string,
-  usedHeadingIds: Map<string, number>
-): string {
-  @{function slugifyHeading(text, usedHeadingIds)}
-}
-function renderInlineMarkdown(rawText: string): string {
-  @{function renderInlineMarkdown(rawText)}
-}
-function splitTableRow(rowLine: string): string[] {
-  @{function splitTableRow(rowLine)}
-}
-function renderProseToHtml(
-  markdown: string,
-  usedHeadingIds: Map<string, number>
-): string {
-  @{function renderProseToHtml(markdown, usedHeadingIds)}
-}
-function renderCodeContent(rawContent: string): string {
-  @{function renderCodeContent(rawContent)}
-}
-function weaveBlocks(blocks: WeaveBlock[]): {
-  html: string;
-  missingReferences: string[];
-} {
-  @{function weaveBlocks(blocks)}
-}
-function buildToc(weavedHtml: string): string {
-  @{function buildToc(weavedHtml)}
-}
-function buildBlockIndex(weavedHtml: string): string {
-  @{function buildBlockIndex(weavedHtml)}
-}
-function applyHtmlTemplate(
-  weavedHtml: string,
-  inputTemplate: string,
-  title: string
-): string {
-  @{function applyHtmlTemplate(weavedHtml, inputTemplate, title)}
 }
 function resolveTemplatePath(
   rawPath: string,
@@ -5366,17 +6260,8 @@ function resolveTemplatePath(
 async function weaveNotebook() {
   @{function weaveNotebook()}
 }
-function indentMultilineText(content: string, indent: string): string {
-  @{function indentMultilineText(content, indent)}
-}
 async function mergeIntoCaller(argument?: unknown) {
   @{function mergeIntoCaller(argument)}
-}
-function getSelectedLineRange(selection: vscode.Selection): {
-  firstLine: number;
-  lastLine: number;
-} {
-  @{function getSelectedLineRange(selection)}
 }
 async function splitSelection(resource?: vscode.Uri, includeReference = true) {
   @{function splitSelection(resource, includeReference)}

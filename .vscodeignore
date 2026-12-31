@@ -1,0 +1,4 @@
+# this replaces .gitignore for vsce
+*.vsix
+node_modules/**
+jetbrains/**
