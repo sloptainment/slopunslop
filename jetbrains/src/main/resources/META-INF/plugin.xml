@@ -6,6 +6,7 @@
     <p>Literate programming in Markdown files. Fenced code with a name is a block, <code>@{name}</code> puts a
     block inside another one, and a block named <code>/like/this.c</code> is a file.</p>
     <ul>
+      <li>A notebook view: rendered prose, and real editing in the code</li>
       <li>Code in a block is understood as part of the program it ends up in</li>
       <li>Go to, complete, rename and create blocks</li>
       <li>Split a selection into its own block, or merge a block back into its caller</li>
@@ -20,6 +21,7 @@
 
   <extensions defaultExtensionNs="com.intellij">
     <notificationGroup id="slopunslop" displayType="BALLOON"/>
+    <fileEditorProvider implementation="slopunslop.NotebookEditorProvider"/>
     <editorFactoryListener implementation="slopunslop.FocusTracker"/>
     <applicationConfigurable parentId="tools" id="slopunslop" displayName="slopunslop" instance="slopunslop.SettingsPage"/>
     <toolWindow id="Code Blocks" anchor="left" secondary="true" icon="AllIcons.Nodes.Tag"
@@ -43,12 +45,19 @@
     <group id="slopunslop" text="Program Notebook" popup="true">
       <add-to-group group-id="ToolsMenu" anchor="last"/>
       <add-to-group group-id="EditorPopupMenu" anchor="last"/>
+      <action id="slopunslop.openAsNotebook" class="slopunslop.OpenAsNotebookAction" text="Open as Notebook"/>
       <action id="slopunslop.goToBlock" class="slopunslop.GoToBlockAction" text="Go to Block…"/>
       <action id="slopunslop.rename" class="slopunslop.RenameBlockAction" text="Rename Block…"/>
       <separator/>
       <action id="slopunslop.split" class="slopunslop.SplitAndIncludeAction" text="Split and Include…"/>
       <action id="slopunslop.splitOff" class="slopunslop.SplitOffAction" text="Split Off…"/>
       <action id="slopunslop.merge" class="slopunslop.MergeIntoCallerAction" text="Merge Block into Caller"/>
+      <separator/>
+      <action id="slopunslop.addCode" class="slopunslop.AddCodeAction" text="Add Code Block Below"/>
+      <action id="slopunslop.addProse" class="slopunslop.AddProseAction" text="Add Prose Below"/>
+      <action id="slopunslop.moveUp" class="slopunslop.MoveUpAction" text="Move Cell Up"/>
+      <action id="slopunslop.moveDown" class="slopunslop.MoveDownAction" text="Move Cell Down"/>
+      <action id="slopunslop.deleteCell" class="slopunslop.DeleteCellAction" text="Delete Cell"/>
       <separator/>
       <action id="slopunslop.tangle" class="slopunslop.TangleAction" text="Tangle to Folder…"/>
       <action id="slopunslop.weave" class="slopunslop.WeaveAction" text="Weave to File…"/>

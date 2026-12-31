@@ -58,6 +58,6 @@ The JetBrains plugin has the same tools, from the same code. What's different:
 
 - The server starts with the first notebook you open. Get the setup command from **Tools > Program Notebook > Copy Claude MCP Setup Command**. The server is called `slopunslop-jetbrains`.
 - The default port is `47616`, so it can run next to VS Code. It's in **Settings > Tools > slopunslop** and changes without a restart, but redo the setup afterwards.
-- Any open `.md` file counts as a notebook.
+- Any open `.md` file counts as a notebook, in either tab.
 - The IDE saves files on its own, so an edit may be saved before you've looked at it. Each edit is one undo.
 - A second JetBrains IDE needs its own port. Each one has its own token.

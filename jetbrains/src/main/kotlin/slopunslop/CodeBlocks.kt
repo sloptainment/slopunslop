@@ -221,24 +221,23 @@ class UsedInProvider : DaemonBoundCodeVisionProvider {
 
   override fun computeForEditor(editor: Editor, file: PsiFile): List<Pair<TextRange, CodeVisionEntry>> {
     if (!Notebook.isMarkdown(file.virtualFile)) return emptyList()
+    if (NotebookView.of(editor) != null) return emptyList() // the headers say it already
     val notebook = Notebook.literate(file) ?: return emptyList()
     return notebook.cells.filter { it.usedIn.isNotEmpty() }.map { cell ->
-      val callers = cell.usedIn.map { notebook.cells[it].label }
-      val shown = callers.take(3).joinToString() + if (callers.size > 3) " and ${callers.size - 3} more" else ""
       val title = cell.title
       TextRange(cell.start, cell.start + 3) to
-        ClickableTextCodeVisionEntry("used in $shown", id, { _, clicked -> goToCaller(clicked, title) })
+        ClickableTextCodeVisionEntry(notebook.usedIn(cell), id, { _, clicked -> goToCaller(clicked, title) })
     }
   }
 
-  private fun goToCaller(editor: Editor, title: String?) {
-    val project = editor.project ?: return
-    val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return
-    val notebook = Notebook.of(editor.document)
-    val cell = notebook.namedBlocks.find { it.value.title == title }?.value ?: return
-    val callers = cell.usedIn.map { notebook.cells[it] }
-    val single = callers.singleOrNull()
-    if (single == null) return chooseBlock(project, editor, "Go to Where It Is Used", callers)
-    reveal(project, file, single.references.find { it.name == title }?.start ?: single.landing)
-  }
+}
+
+fun goToCaller(editor: Editor, title: String?) {
+  val project = editor.project ?: return
+  val file = FileDocumentManager.getInstance().getFile(editor.document) ?: return
+  val notebook = Notebook.of(editor.document)
+  val cell = notebook.namedBlocks.find { it.value.title == title }?.value ?: return
+  val callers = cell.usedIn.map { notebook.cells[it] }
+  val single = callers.singleOrNull() ?: return chooseBlock(project, editor, "Go to Where It Is Used", callers)
+  reveal(project, file, single.references.find { it.name == title }?.start ?: single.landing)
 }

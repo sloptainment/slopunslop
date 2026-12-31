@@ -6,6 +6,7 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.ScrollType
 import com.intellij.openapi.fileChooser.FileChooser
 import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.fileChooser.FileChooserFactory
@@ -219,3 +220,32 @@ class WeaveAction : NotebookAction() {
     return Files.readString(if (path.isAbsolute || base == null) path else base.resolve(path))
   }
 }
+
+/** Adding, moving and deleting cells: [function] is one of the bridge's, and says where the cursor goes. */
+fun changeCells(project: Project, editor: Editor, function: String, index: Int, name: String, vararg more: Any?) {
+  val notebook = Notebook.of(editor.document)
+  val plan = notebook.plan(function, index, *more)
+  if (!carryOut(project, editor.document, notebook, plan, name) || plan.caret < 0) return
+  editor.selectionModel.removeSelection()
+  val moved = Notebook.of(editor.document).let { it.cells.getOrNull(it.indexAt(plan.caret)) }
+  // in the code and not on its fence, so that a notebook view can go on hiding that
+  val caret = if (function == "moveCell" && moved?.code == true) moved.landing else plan.caret
+  editor.caretModel.moveToOffset(caret)
+  editor.scrollingModel.scrollToCaret(ScrollType.MAKE_VISIBLE)
+  editor.contentComponent.requestFocusInWindow()
+}
+
+abstract class CellAction(
+  private val function: String,
+  private val label: String,
+  private vararg val more: Any?,
+) : NotebookAction() {
+  override fun perform(project: Project, editor: Editor, notebook: Notebook) =
+    changeCells(project, editor, function, notebook.indexBefore(editor.caretModel.offset), label, *more)
+}
+
+class AddCodeAction : CellAction("addCode", "Add Code Block Below")
+class AddProseAction : CellAction("addProse", "Add Prose Below")
+class MoveUpAction : CellAction("moveCell", "Move Cell Up", -1)
+class MoveDownAction : CellAction("moveCell", "Move Cell Down", 1)
+class DeleteCellAction : CellAction("deleteCell", "Delete Cell")

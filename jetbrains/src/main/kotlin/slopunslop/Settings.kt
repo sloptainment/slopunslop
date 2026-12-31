@@ -11,6 +11,7 @@ import com.intellij.openapi.fileChooser.FileChooserDescriptorFactory
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.ui.dsl.builder.AlignX
 import com.intellij.ui.dsl.builder.bindIntText
+import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
 import java.security.SecureRandom
@@ -23,6 +24,7 @@ class Settings : SimplePersistentStateComponent<Settings.Options>(Options()) {
   class Options : BaseState() {
     var mcpPort by property(DEFAULT_MCP_PORT)
     var templateHtml by string("")
+    var notebookFirst by property(false)
   }
 
   companion object {
@@ -51,6 +53,10 @@ class McpToken : SimplePersistentStateComponent<McpToken.Saved>(Saved()) {
 class SettingsPage : BoundConfigurable("slopunslop") {
   override fun createPanel() = panel {
     val options = Settings.instance.state
+    row {
+      checkBox("Open literate files as a notebook").bindSelected(options::notebookFirst)
+        .comment("Puts the Notebook tab first. Otherwise it's next to the normal editor.")
+    }
     row("MCP port:") {
       intTextField(0..65535).bindIntText(options::mcpPort)
         .comment("On 127.0.0.1. Anything below 1024 turns the MCP server off.")

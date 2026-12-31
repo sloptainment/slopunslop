@@ -5073,6 +5073,9 @@ export function completeName(
 export function tangleFiles(notebook: SourceNotebook): string {
   @{function tangleFiles(notebook)}
 }
+export function proseHtml(notebook: SourceNotebook): string {
+  @{function proseHtml(notebook)}
+}
 export function weave(
   notebook: SourceNotebook,
   template: string,
@@ -5362,6 +5365,9 @@ function insertFence(
 ): TextEdit {
   @{function insertFence(notebook, insertAt, name, languageId, code)}
 }
+function removal(notebook: SourceNotebook, cell: SourceCell): TextEdit {
+  @{function removal(notebook, cell)}
+}
 export function checkName(
   notebook: SourceNotebook,
   name: string,
@@ -5387,6 +5393,7 @@ export function rename(
 export function merge(notebook: SourceNotebook, index: number): string {
   @{function merge(notebook, index)}
 }
+@{moving cells around}
 export function split(
   notebook: SourceNotebook,
   index: number,
@@ -5446,7 +5453,7 @@ const problem = core.validateNewBlockName(notebook, name, {
 if (problem) {
   return answer({ problem });
 }
-const languageId = notebook.cells[after].at.languageId;
+const { languageId } = notebook.cells[after].at;
 return answer({
   edits: [insertFence(notebook, after + 1, name, languageId, "")]
 });
@@ -5476,15 +5483,85 @@ return answer({
 });
 ```
 
-the block's blank line goes away along with the block:
+VS Code's notebook comes with buttons for adding, moving and deleting cells. an editor without notebooks needs those too. `caret` is where the cursor should end up.
 
-```ts function merge(notebook, index)
-const plan = core.planMerge(notebook.cells[index]);
-if ("problem" in plan) {
-  return answer(plan);
+```ts moving cells around
+export function addCode(notebook: SourceNotebook, after: number): string {
+  @{function addCode(notebook, after)}
 }
-const callerStart = plan.caller.at.textStart;
-let { start, end } = plan.cell.at;
+export function addProse(notebook: SourceNotebook, after: number): string {
+  @{function addProse(notebook, after)}
+}
+export function moveCell(
+  notebook: SourceNotebook,
+  index: number,
+  by: number
+): string {
+  @{function moveCell(notebook, index, by)}
+}
+export function deleteCell(notebook: SourceNotebook, index: number): string {
+  const cell = notebook.cells[index];
+  return answer(
+    cell ? { edits: [removal(notebook, cell)] } : { problem: "put the cursor in a cell." }
+  );
+}
+```
+
+a new block speaks the same language as the closest one above it:
+
+```ts function addCode(notebook, after)
+let languageId = "plaintext";
+for (const cell of notebook.cells.slice(0, after + 1)) {
+  if (cell.kind === core.CellKind.Code) {
+    languageId = cell.at.languageId;
+  }
+}
+const edit = insertFence(notebook, after + 1, "", languageId, "");
+return answer({
+  edits: [edit],
+  caret: edit.start + edit.text.lastIndexOf("\n```")
+});
+```
+
+prose that doesn't have any text yet can't be written down in this format, so all this can do is make room for it:
+
+```ts function addProse(notebook, after)
+const cell = notebook.cells[after];
+if (!cell) {
+  return answer({ edits: [{ start: 0, end: 0, text: "\n\n" }], caret: 0 });
+}
+const { end } = cell.at;
+return answer({ edits: [{ start: end, end, text: "\n\n" }], caret: end + 2 });
+```
+
+moving is trading places with the neighbor. what's between them stays where it is.
+
+```ts function moveCell(notebook, index, by)
+const cell = notebook.cells[index];
+const neighbor = notebook.cells[index + by];
+if (!cell) {
+  return answer({ problem: "put the cursor in a cell." });
+}
+if (!neighbor) {
+  return answer({ problem: `this is already the ${by < 0 ? "first" : "last"} cell.` });
+}
+const textOf = ({ at }: SourceCell) => notebook.source.slice(at.start, at.end);
+const swap = (from: SourceCell, to: SourceCell) => ({
+  start: to.at.start,
+  end: to.at.end,
+  text: textOf(from)
+});
+const longer = textOf(neighbor).length - textOf(cell).length;
+return answer({
+  edits: inOrder([swap(cell, neighbor), swap(neighbor, cell)]),
+  caret: by < 0 ? neighbor.at.start : neighbor.at.start + longer
+});
+```
+
+a cell's blank line goes away along with the cell:
+
+```ts function removal(notebook, cell)
+let { start, end } = cell.at;
 const { source } = notebook;
 if (source.slice(end).trim() === "") {
   while (start > 0 && source[start - 1] === "\n") {
@@ -5495,6 +5572,15 @@ if (source.slice(end).trim() === "") {
     end += 1;
   }
 }
+return { start, end, text: "" };
+```
+
+```ts function merge(notebook, index)
+const plan = core.planMerge(notebook.cells[index]);
+if ("problem" in plan) {
+  return answer(plan);
+}
+const callerStart = plan.caller.at.textStart;
 return answer({
   edits: inOrder([
     {
@@ -5502,7 +5588,7 @@ return answer({
       end: callerStart + plan.end,
       text: plan.text
     },
-    { start, end, text: "" }
+    removal(notebook, plan.cell)
   ]),
   done: plan.done
 });
@@ -5556,6 +5642,24 @@ const lengthOf = (count: number) =>
   lines.slice(0, count).reduce((sum, line) => sum + line.length + 1, 0);
 const start = textStart + lengthOf(plan.first);
 const end = textStart + lengthOf(plan.last + 1) - 1;
+```
+
+### prose
+
+the same html that weaving makes, one piece per cell, with nothing for the code. a comment like `<!-- notebook -->` is a note to a program and not something to read.
+
+```ts function proseHtml(notebook)
+const usedHeadingIds = new Map<string, number>();
+return JSON.stringify(
+  notebook.cells.map((cell) =>
+    cell.kind === core.CellKind.Code
+      ? ""
+      : core.renderProseToHtml(
+          cell.at.text.replace(/^[ \t]*<!--[\s\S]*?-->[ \t]*$/gm, ""),
+          usedHeadingIds
+        )
+  )
+);
 ```
 
 ### tangle

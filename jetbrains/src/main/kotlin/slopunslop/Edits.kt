@@ -52,6 +52,8 @@ fun carryOut(project: Project, document: Document, notebook: Notebook, plan: Pla
 }
 
 fun reveal(project: Project, file: VirtualFile, offset: Int) {
+  // the IDE would go to the first tab of the file, whichever one you're looking at
+  (FileEditorManager.getInstance(project).getSelectedEditor(file) as? NotebookEditor)?.let { return it.reveal(offset) }
   val editor = FileEditorManager.getInstance(project).openTextEditor(OpenFileDescriptor(project, file, offset), true)
   editor?.scrollingModel?.scrollToCaret(ScrollType.CENTER_UP)
 }

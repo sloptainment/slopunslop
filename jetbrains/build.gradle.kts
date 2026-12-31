@@ -83,6 +83,8 @@ tasks.processResources {
 
 tasks.withType<Test>().configureEach {
   systemProperty("slopunslop.doc", file("../docs/slopunslop.md").path)
+  // -Ppictures=folder to see what the notebook view looks like
+  providers.gradleProperty("pictures").orNull?.let { systemProperty("slopunslop.pictures", it) }
 }
 
 // same plugin, built for the oldest IDE, running in a newer one: ./gradlew testLatest

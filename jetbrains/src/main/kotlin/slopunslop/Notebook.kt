@@ -31,6 +31,7 @@ class Plan(
   val problem: String? = null,
   val edits: List<TextEdit> = emptyList(),
   val done: String? = null,
+  val caret: Int = -1,
 )
 
 class Piece(val prefix: String = "", val start: Int = 0, val end: Int = 0)
@@ -51,7 +52,14 @@ class Notebook private constructor(val text: String) {
     namedBlocks.any { it.value.title!!.startsWith("/") } || cells.any { cell -> cell.references.any { it.target >= 0 } }
 
   fun indexAt(offset: Int): Int = cells.indexOfFirst { it.start <= offset && offset <= it.end }
+  /** The cell at [offset], or the last one before it. */
+  fun indexBefore(offset: Int): Int = cells.indexOfLast { it.start <= offset }
   fun codeIndexAt(offset: Int): Int = indexAt(offset).takeIf { it >= 0 && cells[it].code } ?: -1
+
+  fun usedIn(cell: Cell): String {
+    val callers = cell.usedIn.map { cells[it].label }
+    return "used in " + callers.take(3).joinToString() + if (callers.size > 3) " and ${callers.size - 3} more" else ""
+  }
 
   fun referenceAt(offset: Int): Reference? =
     cells.getOrNull(indexAt(offset))?.references?.find { it.start <= offset && offset <= it.end }

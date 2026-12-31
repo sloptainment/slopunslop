@@ -250,6 +250,20 @@ function insertFence(
     text: "\n\n" + fence + (atEnd ? "\n" : "")
   };
 }
+function removal(notebook: SourceNotebook, cell: SourceCell): TextEdit {
+  let { start, end } = cell.at;
+  const { source } = notebook;
+  if (source.slice(end).trim() === "") {
+    while (start > 0 && source[start - 1] === "\n") {
+      start -= 1;
+    }
+  } else {
+    for (let count = 0; count < 2 && source[end] === "\n"; count++) {
+      end += 1;
+    }
+  }
+  return { start, end, text: "" };
+}
 export function checkName(
   notebook: SourceNotebook,
   name: string,
@@ -275,7 +289,7 @@ export function createBlock(
   if (problem) {
     return answer({ problem });
   }
-  const languageId = notebook.cells[after].at.languageId;
+  const { languageId } = notebook.cells[after].at;
   return answer({
     edits: [insertFence(notebook, after + 1, name, languageId, "")]
   });
@@ -313,17 +327,6 @@ export function merge(notebook: SourceNotebook, index: number): string {
     return answer(plan);
   }
   const callerStart = plan.caller.at.textStart;
-  let { start, end } = plan.cell.at;
-  const { source } = notebook;
-  if (source.slice(end).trim() === "") {
-    while (start > 0 && source[start - 1] === "\n") {
-      start -= 1;
-    }
-  } else {
-    for (let count = 0; count < 2 && source[end] === "\n"; count++) {
-      end += 1;
-    }
-  }
   return answer({
     edits: inOrder([
       {
@@ -331,10 +334,62 @@ export function merge(notebook: SourceNotebook, index: number): string {
         end: callerStart + plan.end,
         text: plan.text
       },
-      { start, end, text: "" }
+      removal(notebook, plan.cell)
     ]),
     done: plan.done
   });
+}
+export function addCode(notebook: SourceNotebook, after: number): string {
+  let languageId = "plaintext";
+  for (const cell of notebook.cells.slice(0, after + 1)) {
+    if (cell.kind === core.CellKind.Code) {
+      languageId = cell.at.languageId;
+    }
+  }
+  const edit = insertFence(notebook, after + 1, "", languageId, "");
+  return answer({
+    edits: [edit],
+    caret: edit.start + edit.text.lastIndexOf("\n```")
+  });
+}
+export function addProse(notebook: SourceNotebook, after: number): string {
+  const cell = notebook.cells[after];
+  if (!cell) {
+    return answer({ edits: [{ start: 0, end: 0, text: "\n\n" }], caret: 0 });
+  }
+  const { end } = cell.at;
+  return answer({ edits: [{ start: end, end, text: "\n\n" }], caret: end + 2 });
+}
+export function moveCell(
+  notebook: SourceNotebook,
+  index: number,
+  by: number
+): string {
+  const cell = notebook.cells[index];
+  const neighbor = notebook.cells[index + by];
+  if (!cell) {
+    return answer({ problem: "put the cursor in a cell." });
+  }
+  if (!neighbor) {
+    return answer({ problem: `this is already the ${by < 0 ? "first" : "last"} cell.` });
+  }
+  const textOf = ({ at }: SourceCell) => notebook.source.slice(at.start, at.end);
+  const swap = (from: SourceCell, to: SourceCell) => ({
+    start: to.at.start,
+    end: to.at.end,
+    text: textOf(from)
+  });
+  const longer = textOf(neighbor).length - textOf(cell).length;
+  return answer({
+    edits: inOrder([swap(cell, neighbor), swap(neighbor, cell)]),
+    caret: by < 0 ? neighbor.at.start : neighbor.at.start + longer
+  });
+}
+export function deleteCell(notebook: SourceNotebook, index: number): string {
+  const cell = notebook.cells[index];
+  return answer(
+    cell ? { edits: [removal(notebook, cell)] } : { problem: "put the cursor in a cell." }
+  );
 }
 export function split(
   notebook: SourceNotebook,
@@ -392,6 +447,19 @@ export function tangleFiles(notebook: SourceNotebook): string {
       title,
       text: notebook.tangle(cell).text
     }))
+  );
+}
+export function proseHtml(notebook: SourceNotebook): string {
+  const usedHeadingIds = new Map<string, number>();
+  return JSON.stringify(
+    notebook.cells.map((cell) =>
+      cell.kind === core.CellKind.Code
+        ? ""
+        : core.renderProseToHtml(
+            cell.at.text.replace(/^[ \t]*<!--[\s\S]*?-->[ \t]*$/gm, ""),
+            usedHeadingIds
+          )
+    )
   );
 }
 export function weave(
