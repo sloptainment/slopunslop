@@ -1,4 +1,5 @@
 import * as vscode from "vscode";
+import * as childProcess from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -152,6 +153,361 @@ interface TangleResult {
   text: string;
   segments: TangleSegment[];
 }
+const jupyterOutputs = new Map<string, string>();
+interface JupyterRunResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+}
+interface ExpandExecutionOptions {
+  executeJupyter: boolean;
+  cwd: string;
+  token?: vscode.CancellationToken;
+}
+function isJupyterBlock(name: string | undefined): boolean {
+  if (!name) {
+    return false;
+  }
+  return name.startsWith("!");
+}
+function hasJupyterBlocks(notebook: vscode.NotebookDocument): boolean {
+  for (const entry of getNamedCodeCells(notebook)) {
+    if (isJupyterBlock(entry.title)) {
+      return true;
+    }
+  }
+  return false;
+}
+function scriptCwdForNotebook(
+  notebook: vscode.NotebookDocument,
+  overrideCwd?: string
+): string {
+  if (overrideCwd) {
+    return overrideCwd;
+  }
+  if (notebook.uri.scheme === "file") {
+    return path.dirname(notebook.uri.fsPath);
+  }
+  const folders = vscode.workspace.workspaceFolders;
+  if (folders && folders.length > 0) {
+    return folders[0].uri.fsPath;
+  }
+  return os.tmpdir();
+}
+function clearJupyterOutputsForNotebook(
+  notebook: vscode.NotebookDocument
+): void {
+  for (const cell of notebook.getCells()) {
+    jupyterOutputs.delete(cell.document.uri.toString());
+  }
+}
+function parseHashbang(
+  code: string,
+  platform: NodeJS.Platform
+): { command: string; args: string[] } {
+  const trimmed = code.trim();
+  if (!trimmed.startsWith("#!")) {
+    throw new Error("Missing #! line at start of ! block.");
+  }
+
+  const newlineIndex = trimmed.indexOf("\n");
+  let firstLine = trimmed;
+  if (newlineIndex !== -1) {
+    firstLine = trimmed.slice(0, newlineIndex);
+  }
+  const hashbang = firstLine.slice(2).trim();
+  if (hashbang.length === 0) {
+    throw new Error("Missing interpreter after #!.");
+  }
+
+  // Match Linux / NailIt semantics: interpreter plus at most one argument.
+  const words: string[] = [];
+  const spaceMatch = /[ \t]+/.exec(hashbang);
+  if (spaceMatch) {
+    words.push(hashbang.slice(0, spaceMatch.index));
+    words.push(hashbang.slice(spaceMatch.index + spaceMatch[0].length));
+  } else {
+    words.push(hashbang);
+  }
+
+  if (platform === "win32") {
+    if (
+      words.length === 2 &&
+      path.win32.basename(words[0]) === "env" &&
+      !words[1].startsWith("-")
+    ) {
+      words.shift();
+    }
+    words[0] = path.win32.basename(words[0]);
+  } else if (!words[0].includes("/")) {
+    // A kernel hashbang never searches PATH, so pin bare names to CWD.
+    words[0] = "./" + words[0];
+  }
+
+  return {
+    command: words[0],
+    args: words.slice(1)
+  };
+}
+async function runJupyterScript(
+  code: string,
+  cwd: string,
+  token?: vscode.CancellationToken
+): Promise<JupyterRunResult> {
+  if (token?.isCancellationRequested) {
+    throw new Error("Execution cancelled.");
+  }
+
+  const parsed = parseHashbang(code, process.platform);
+  const trimmed = code.trim();
+  const randomTag = crypto.randomBytes(6).toString("hex");
+  const scriptPath = path.join(os.tmpdir(), `slopunslop_${randomTag}`);
+  fs.writeFileSync(scriptPath, trimmed + "\n", { mode: 0o600 });
+
+  try {
+    return await new Promise<JupyterRunResult>((resolve, reject) => {
+      const child = childProcess.spawn(
+        parsed.command,
+        [...parsed.args, scriptPath],
+        {
+          cwd,
+          stdio: ["ignore", "pipe", "pipe"]
+        }
+      );
+
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+      let cancelSubscription: vscode.Disposable | undefined;
+
+      const finish = (callback: () => void): void => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cancelSubscription?.dispose();
+        callback();
+      };
+
+      if (token) {
+        cancelSubscription = token.onCancellationRequested(() => {
+          child.kill();
+          finish(() => {
+            reject(new Error("Execution cancelled."));
+          });
+        });
+      }
+
+      child.stdout.on("data", (chunk: Buffer) => {
+        stdoutChunks.push(chunk);
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        stderrChunks.push(chunk);
+      });
+      child.on("error", (error: Error) => {
+        finish(() => {
+          reject(error);
+        });
+      });
+      child.on("close", (exitCode: number | null) => {
+        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const stderr = Buffer.concat(stderrChunks).toString("utf8");
+        let resolvedCode = 1;
+        if (exitCode !== null) {
+          resolvedCode = exitCode;
+        }
+        finish(() => {
+          resolve({ stdout, stderr, exitCode: resolvedCode });
+        });
+      });
+    });
+  } finally {
+    try {
+      fs.rmSync(scriptPath, { force: true });
+    } catch {
+    }
+  }
+}
+async function execJupyterOrThrow(
+  code: string,
+  cwd: string,
+  token?: vscode.CancellationToken
+): Promise<string> {
+  const runResult = await runJupyterScript(code, cwd, token);
+  if (runResult.exitCode !== 0) {
+    let detail = `Script exited with code ${runResult.exitCode}`;
+    const trimmedError = runResult.stderr.trim();
+    if (trimmedError.length > 0) {
+      detail += `: ${trimmedError}`;
+    }
+    throw new Error(detail);
+  }
+  return runResult.stdout;
+}
+async function expandBlockContent(
+  content: string,
+  lookupBlock: (name: string) => string | undefined,
+  ancestors: Set<string>,
+  options: ExpandExecutionOptions
+): Promise<string> {
+  let text = "";
+  let lastIndex = 0;
+
+  for (const reference of findBlockReferences(content)) {
+    if (options.token?.isCancellationRequested) {
+      throw new Error("Execution cancelled.");
+    }
+
+    text += content.slice(lastIndex, reference.index);
+
+    if (reference.escaped) {
+      text += reference.fullMatch.slice(1);
+      lastIndex = reference.index + reference.length;
+      continue;
+    }
+
+    const indent = getLineIndentAt(content, reference.index);
+    const referencedText = lookupBlock(reference.name);
+    if (referencedText === undefined) {
+      text += reference.fullMatch;
+      lastIndex = reference.index + reference.length;
+      continue;
+    }
+
+    if (!ancestors.has(reference.name)) {
+      const nextAncestors = new Set(ancestors);
+      nextAncestors.add(reference.name);
+
+      let expanded = await expandBlockContent(
+        referencedText,
+        lookupBlock,
+        nextAncestors,
+        options
+      );
+      if (options.executeJupyter && isJupyterBlock(reference.name)) {
+        expanded = await execJupyterOrThrow(
+          expanded,
+          options.cwd,
+          options.token
+        );
+      }
+      text += indentMultilineText(expanded.trimEnd(), indent);
+    }
+
+    lastIndex = reference.index + reference.length;
+  }
+
+  text += content.slice(lastIndex);
+  return text;
+}
+async function executeNotebookCells(
+  cells: vscode.NotebookCell[],
+  notebook: vscode.NotebookDocument,
+  controller: vscode.NotebookController,
+  refreshTangles: (notebook: vscode.NotebookDocument) => void
+): Promise<void> {
+  if (!vscode.workspace.isTrusted) {
+    vscode.window.showWarningMessage(
+      "Program Notebook: trust this workspace before running ! blocks."
+    );
+    return;
+  }
+
+  const isBatch = cells.length > 1;
+  const scriptCwd = scriptCwdForNotebook(notebook);
+  const lookupBlock = (name: string): string | undefined => {
+    const foundCell = findNamedCell(notebook, name);
+    if (!foundCell) {
+      return undefined;
+    }
+    return foundCell.document.getText();
+  };
+
+  for (const cell of cells) {
+    const title = getCellTitle(cell);
+    if (!isJupyterBlock(title)) {
+      if (!isBatch) {
+        vscode.window.showInformationMessage(
+          "Program Notebook: only blocks whose title starts with ! can be executed."
+        );
+      }
+      continue;
+    }
+
+    const execution = controller.createNotebookCellExecution(cell);
+    execution.start(Date.now());
+    const cellKey = cell.document.uri.toString();
+
+    try {
+      const expandedCode = await expandBlockContent(
+        cell.document.getText(),
+        lookupBlock,
+        new Set([title!]),
+        {
+          executeJupyter: true,
+          cwd: scriptCwd,
+          token: execution.token
+        }
+      );
+      const runResult = await runJupyterScript(
+        expandedCode,
+        scriptCwd,
+        execution.token
+      );
+
+      const outputItems: vscode.NotebookCellOutputItem[] = [];
+      if (runResult.stdout.length > 0) {
+        outputItems.push(vscode.NotebookCellOutputItem.stdout(runResult.stdout));
+      }
+      if (runResult.stderr.length > 0) {
+        outputItems.push(vscode.NotebookCellOutputItem.stderr(runResult.stderr));
+      }
+      if (runResult.exitCode !== 0 && runResult.stderr.length === 0) {
+        outputItems.push(
+          vscode.NotebookCellOutputItem.stderr(
+            `Script exited with code ${runResult.exitCode}\n`
+          )
+        );
+      }
+
+      if (outputItems.length > 0) {
+        await execution.replaceOutput([
+          new vscode.NotebookCellOutput(outputItems)
+        ]);
+      } else {
+        await execution.clearOutput();
+      }
+
+      if (runResult.exitCode === 0) {
+        jupyterOutputs.set(cellKey, runResult.stdout);
+        execution.end(true, Date.now());
+      } else {
+        jupyterOutputs.delete(cellKey);
+        execution.end(false, Date.now());
+      }
+      refreshTangles(notebook);
+    } catch (error) {
+      if (execution.token.isCancellationRequested) {
+        execution.end(undefined, Date.now());
+        break;
+      }
+      let thrownError: Error;
+      if (error instanceof Error) {
+        thrownError = error;
+      } else {
+        thrownError = new Error(getErrorMessage(error));
+      }
+      await execution.replaceOutput([
+        new vscode.NotebookCellOutput([
+          vscode.NotebookCellOutputItem.error(thrownError)
+        ])
+      ]);
+      jupyterOutputs.delete(cellKey);
+      execution.end(false, Date.now());
+      refreshTangles(notebook);
+    }
+  }
+}
 function findNamedCell(
   notebook: vscode.NotebookDocument,
   name: string
@@ -266,45 +622,54 @@ function tangleBlock(
     const indent = getLineIndentAt(content, reference.index);
     const referencedCell = findNamedCell(cell.notebook, reference.name);
     if (referencedCell) {
-      const inner = tangleBlock(referencedCell, ancestors);
-      const innerText = inner.text.trimEnd();
-      const outerStart = text.length;
-      text += indentMultilineText(innerText, indent);
-      const addedIndentOffsets = new Uint32Array(innerText.length + 1);
-      for (let charIndex = 0; charIndex < innerText.length; charIndex++) {
-        let extraIndent = 0;
-        if (
-          charIndex > 0 &&
-          innerText[charIndex - 1] === "\n" &&
-          innerText[charIndex] !== "\n"
-        ) {
-          extraIndent = indent.length;
+      if (isJupyterBlock(reference.name)) {
+        const cachedOutput = jupyterOutputs.get(
+          referencedCell.document.uri.toString()
+        );
+        if (cachedOutput !== undefined) {
+          text += indentMultilineText(cachedOutput.trimEnd(), indent);
         }
-        addedIndentOffsets[charIndex + 1] =
-          addedIndentOffsets[charIndex] + extraIndent;
-      }
-      const shiftAt = (position: number) =>
-        addedIndentOffsets[Math.min(position, innerText.length) + 1];
-
-      for (const segment of inner.segments) {
-        const segmentEnd = Math.min(segment.tangledEnd, innerText.length);
-        let lineStart = segment.tangledStart;
-        while (lineStart < segmentEnd) {
-          let lineEnd = segmentEnd;
-          if (indent !== "") {
-            const newlineIndex = innerText.indexOf("\n", lineStart);
-            if (newlineIndex !== -1 && newlineIndex < segmentEnd) {
-              lineEnd = newlineIndex + 1;
-            }
+      } else {
+        const inner = tangleBlock(referencedCell, ancestors);
+        const innerText = inner.text.trimEnd();
+        const outerStart = text.length;
+        text += indentMultilineText(innerText, indent);
+        const addedIndentOffsets = new Uint32Array(innerText.length + 1);
+        for (let charIndex = 0; charIndex < innerText.length; charIndex++) {
+          let extraIndent = 0;
+          if (
+            charIndex > 0 &&
+            innerText[charIndex - 1] === "\n" &&
+            innerText[charIndex] !== "\n"
+          ) {
+            extraIndent = indent.length;
           }
-          const start = outerStart + lineStart + shiftAt(lineStart);
-          segments.push({
-            tangledStart: start,
-            tangledEnd: start + (lineEnd - lineStart),
-            cell: segment.cell,
-            cellOffset: segment.cellOffset + (lineStart - segment.tangledStart)
-          });
-          lineStart = lineEnd;
+          addedIndentOffsets[charIndex + 1] =
+            addedIndentOffsets[charIndex] + extraIndent;
+        }
+        const shiftAt = (position: number) =>
+          addedIndentOffsets[Math.min(position, innerText.length) + 1];
+
+        for (const segment of inner.segments) {
+          const segmentEnd = Math.min(segment.tangledEnd, innerText.length);
+          let lineStart = segment.tangledStart;
+          while (lineStart < segmentEnd) {
+            let lineEnd = segmentEnd;
+            if (indent !== "") {
+              const newlineIndex = innerText.indexOf("\n", lineStart);
+              if (newlineIndex !== -1 && newlineIndex < segmentEnd) {
+                lineEnd = newlineIndex + 1;
+              }
+            }
+            const start = outerStart + lineStart + shiftAt(lineStart);
+            segments.push({
+              tangledStart: start,
+              tangledEnd: start + (lineEnd - lineStart),
+              cell: segment.cell,
+              cellOffset: segment.cellOffset + (lineStart - segment.tangledStart)
+            });
+            lineStart = lineEnd;
+          }
         }
       }
     } else {
@@ -1578,39 +1943,133 @@ async function tangleNotebook() {
   }
 
   const targetDirectory = selectedFolders[0].fsPath;
-  const confirmation = await vscode.window.showInformationMessage(
-    `Tangle to ${targetDirectory}?`,
-    { modal: true },
-    "OK"
-  );
-  if (confirmation !== "OK") {
-    return;
+  const notebookHasJupyter = hasJupyterBlocks(notebook);
+  let executeJupyter = false;
+
+  if (notebookHasJupyter && vscode.workspace.isTrusted) {
+    const choice = await vscode.window.showInformationMessage(
+      `Tangle to ${targetDirectory}?`,
+      { modal: true },
+      "Tangle & Run ! blocks",
+      "Tangle without running"
+    );
+    if (choice === "Tangle & Run ! blocks") {
+      executeJupyter = true;
+    } else if (choice !== "Tangle without running") {
+      return;
+    }
+  } else {
+    let promptMessage = `Tangle to ${targetDirectory}?`;
+    if (notebookHasJupyter) {
+      promptMessage +=
+        " (Workspace is untrusted; ! blocks will not be executed.)";
+    }
+    const confirmation = await vscode.window.showInformationMessage(
+      promptMessage,
+      { modal: true },
+      "OK"
+    );
+    if (confirmation !== "OK") {
+      return;
+    }
   }
   const resolvedTarget = path.resolve(targetDirectory);
-  let writtenCount = 0;
+  const plannedFiles: Array<{ outputPath: string; text: string }> = [];
   const failures: string[] = [];
+  let wasCancelled = false;
 
-  for (const rootBlock of rootBlocks) {
-    const outputPath = path.resolve(targetDirectory, rootBlock.title.slice(1));
-    const relativePath = path.relative(resolvedTarget, outputPath);
-    if (
-      relativePath === "" ||
-      relativePath === ".." ||
-      relativePath.startsWith(".." + path.sep) ||
-      path.isAbsolute(relativePath)
-    ) {
-      failures.push(`${rootBlock.title} (outside target folder)`);
-      continue;
+  const lookupBlock = (name: string): string | undefined => {
+    const foundCell = findNamedCell(notebook, name);
+    if (!foundCell) {
+      return undefined;
     }
+    return foundCell.document.getText();
+  };
 
+  const realizeFiles = async (
+    token?: vscode.CancellationToken
+  ): Promise<void> => {
+    for (const rootBlock of rootBlocks) {
+      if (token?.isCancellationRequested) {
+        wasCancelled = true;
+        return;
+      }
+      const outputPath = path.resolve(targetDirectory, rootBlock.title.slice(1));
+      const relativePath = path.relative(resolvedTarget, outputPath);
+      if (
+        relativePath === "" ||
+        relativePath === ".." ||
+        relativePath.startsWith(".." + path.sep) ||
+        path.isAbsolute(relativePath)
+      ) {
+        failures.push(`${rootBlock.title} (outside target folder)`);
+        continue;
+      }
+
+      try {
+        const tangledText = await expandBlockContent(
+          rootBlock.cell.document.getText(),
+          lookupBlock,
+          new Set([rootBlock.title]),
+          {
+            executeJupyter,
+            cwd: targetDirectory,
+            token
+          }
+        );
+        plannedFiles.push({ outputPath, text: tangledText });
+      } catch (error) {
+        if (token?.isCancellationRequested) {
+          wasCancelled = true;
+          return;
+        }
+        const message = getErrorMessage(error);
+        failures.push(`${rootBlock.title} (${message})`);
+        if (executeJupyter) {
+          return;
+        }
+      }
+    }
+  };
+
+  if (executeJupyter) {
+    await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: "Program Notebook: tangling and running ! blocks...",
+        cancellable: true
+      },
+      async (_progress, token) => {
+        await realizeFiles(token);
+      }
+    );
+  } else {
+    await realizeFiles();
+  }
+
+  if (wasCancelled) {
+    vscode.window.showInformationMessage(
+      "Program Notebook: tangle cancelled; no files were written."
+    );
+    return;
+  }
+
+  if (failures.length > 0) {
+    vscode.window.showErrorMessage(
+      `Program Notebook: tangle aborted (no files written): ${failures.join(", ")}.`
+    );
+    return;
+  }
+
+  let writtenCount = 0;
+  for (const planned of plannedFiles) {
     try {
-      const tangled = tangleBlock(rootBlock.cell, new Set());
-      fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-      fs.writeFileSync(outputPath, tangled.text, "utf8");
+      fs.mkdirSync(path.dirname(planned.outputPath), { recursive: true });
+      fs.writeFileSync(planned.outputPath, planned.text, "utf8");
       writtenCount += 1;
     } catch (error) {
       const message = getErrorMessage(error);
-      failures.push(`${rootBlock.title} (${message})`);
+      failures.push(`${planned.outputPath} (${message})`);
     }
   }
   if (failures.length > 0) {
@@ -2027,6 +2486,11 @@ const DEFAULT_WEAVE_TEMPLATE = `<!DOCTYPE html>
         background: transparent;
         font-size: inherit;
         overflow-wrap: normal;
+      }
+
+      .code-block pre:has(.cb-output) {
+        border-top: 1px dashed var(--rule);
+        background: var(--bg);
       }
 
       .cb-reference a {
@@ -2560,11 +3024,15 @@ function renderCodeContent(rawContent: string): string {
   }
   return html;
 }
-function weaveBlocks(blocks: WeaveBlock[]): {
+async function weaveBlocks(
+  blocks: WeaveBlock[],
+  options?: ExpandExecutionOptions
+): Promise<{
   html: string;
   missingReferences: string[];
-} {
+}> {
   const referenceLists = new Map<string, Set<string>>();
+  const blockContentMap = new Map<string, string>();
   const missingReferences: string[] = [];
 
   for (let index = 0; index < blocks.length; index++) {
@@ -2572,6 +3040,9 @@ function weaveBlocks(blocks: WeaveBlock[]): {
     if (block.kind === "code" && block.name.length > 0) {
       if (!referenceLists.has(block.name)) {
         referenceLists.set(block.name, new Set<string>());
+      }
+      if (!blockContentMap.has(block.name)) {
+        blockContentMap.set(block.name, block.content);
       }
     }
   }
@@ -2595,6 +3066,10 @@ function weaveBlocks(blocks: WeaveBlock[]): {
     }
   }
 
+  const lookupBlock = (name: string): string | undefined => {
+    return blockContentMap.get(name);
+  };
+
   const usedHeadingIds = new Map<string, number>();
   let generatedHtml = "";
 
@@ -2617,6 +3092,20 @@ function weaveBlocks(blocks: WeaveBlock[]): {
       generatedHtml += `<div class="code-block${languageClass}" id="${normalizedId}">`;
       generatedHtml += `<header class="block-title"><a href="#${normalizedId}">${escapeHtml(block.name)}</a></header>`;
       generatedHtml += `<pre><code class="cb-content">${escapedCode}</code></pre>`;
+      if (options?.executeJupyter && isJupyterBlock(block.name)) {
+        const expandedCode = await expandBlockContent(
+          block.content,
+          lookupBlock,
+          new Set([block.name]),
+          options
+        );
+        const output = await execJupyterOrThrow(
+          expandedCode,
+          options.cwd,
+          options.token
+        );
+        generatedHtml += `<pre><code class="cb-output">${escapeHtml(output)}</code></pre>`;
+      }
       const callers = referenceLists.get(block.name);
       if (callers !== undefined && callers.size > 0) {
         generatedHtml += `<footer class="used-by">Used by `;
@@ -2800,10 +3289,82 @@ async function weaveNotebook() {
       });
     }
   }
-  const weaveResult = weaveBlocks(blocks);
-  const documentTitle = notebook.uri.scheme === "file"
-    ? path.basename(notebook.uri.fsPath)
-    : path.posix.basename(notebook.uri.path) || "notebook.md";
+  const notebookHasJupyter = hasJupyterBlocks(notebook);
+  let executeJupyter = false;
+
+  if (notebookHasJupyter && vscode.workspace.isTrusted) {
+    const choice = await vscode.window.showInformationMessage(
+      "This notebook has ! blocks. Execute them while weaving?",
+      { modal: true },
+      "Weave & Run ! blocks",
+      "Weave without running"
+    );
+    if (choice === "Weave & Run ! blocks") {
+      executeJupyter = true;
+    } else if (choice !== "Weave without running") {
+      return;
+    }
+  } else if (notebookHasJupyter) {
+    vscode.window.showWarningMessage(
+      "Program Notebook: workspace is untrusted; weaving without running ! blocks."
+    );
+  }
+
+  const scriptCwd = scriptCwdForNotebook(notebook);
+  let weaveResult: { html: string; missingReferences: string[] } | undefined;
+  let wasCancelled = false;
+
+  try {
+    if (executeJupyter) {
+      weaveResult = await vscode.window.withProgress(
+        {
+          location: vscode.ProgressLocation.Notification,
+          title: "Program Notebook: weaving and running ! blocks...",
+          cancellable: true
+        },
+        async (_progress, token) => {
+          try {
+            return await weaveBlocks(blocks, {
+              executeJupyter: true,
+              cwd: scriptCwd,
+              token
+            });
+          } catch (error) {
+            if (token.isCancellationRequested) {
+              wasCancelled = true;
+              return undefined;
+            }
+            throw error;
+          }
+        }
+      );
+    } else {
+      weaveResult = await weaveBlocks(blocks);
+    }
+  } catch (error) {
+    const message = getErrorMessage(error);
+    vscode.window.showErrorMessage(
+      `Program Notebook: weave aborted (no file written): ${message}`
+    );
+    return;
+  }
+
+  if (wasCancelled || !weaveResult) {
+    vscode.window.showInformationMessage(
+      "Program Notebook: weave cancelled; no file was written."
+    );
+    return;
+  }
+
+  let documentTitle = "notebook.md";
+  if (notebook.uri.scheme === "file") {
+    documentTitle = path.basename(notebook.uri.fsPath);
+  } else {
+    const baseName = path.posix.basename(notebook.uri.path);
+    if (baseName) {
+      documentTitle = baseName;
+    }
+  }
   const fullHtml = applyHtmlTemplate(weaveResult.html, inputTemplate, documentTitle);
 
   try {
@@ -3445,7 +4006,8 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.workspace.registerNotebookSerializer(
       "notebook.markdown",
-      new MarkdownNotebookSerializer()
+      new MarkdownNotebookSerializer(),
+      { transientOutputs: true }
     )
   );
   context.subscriptions.push(
@@ -3679,6 +4241,50 @@ export function activate(context: vscode.ExtensionContext) {
       "program-tangled",
       tangledContentProvider
     )
+  );
+
+  const jupyterController = vscode.notebooks.createNotebookController(
+    "slopunslop-jupyter",
+    "notebook.markdown",
+    "NailIt (! blocks)"
+  );
+  jupyterController.description = "Runs ! blocks via their #! line";
+  jupyterController.supportsExecutionOrder = false;
+  jupyterController.executeHandler = async (cells, notebook, controller) => {
+    await executeNotebookCells(
+      cells,
+      notebook,
+      controller,
+      (editedNotebook) => {
+        for (const cell of editedNotebook.getCells()) {
+          const uri = tangleUriFor(cell);
+          if (uri) {
+            tangledContentProvider.invalidate(uri);
+          }
+        }
+        const notebookPrefix = editedNotebook.uri.toString() + " ";
+        for (const cacheKey of [...rootFileCache.keys()]) {
+          if (cacheKey.startsWith(notebookPrefix)) {
+            rootFileCache.delete(cacheKey);
+            rootFileWrites.delete(cacheKey);
+          }
+        }
+
+        fileRootCache.clear();
+        const notebookKey = editedNotebook.uri.toString();
+        if (tangleDirs.has(notebookKey)) {
+          clearTimeout(resyncTimers.get(notebookKey));
+          resyncTimers.delete(notebookKey);
+          ignoreRejection(syncTangleTree(editedNotebook));
+        }
+      }
+    );
+  };
+  context.subscriptions.push(jupyterController);
+  context.subscriptions.push(
+    vscode.workspace.onDidCloseNotebookDocument((closedNotebook) => {
+      clearJupyterOutputsForNotebook(closedNotebook);
+    })
   );
 
   context.subscriptions.push(
